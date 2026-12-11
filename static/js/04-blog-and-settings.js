@@ -2743,6 +2743,26 @@ async function openSettings() {
 
           <!-- ==================== TAB 3: 策略与风控参数 ==================== -->
           <div id="tab-strategy" class="settings-tab-pane" style="display:none;">
+            <div class="settings-section" style="background:rgba(56,189,248,0.05);border:1px solid rgba(56,189,248,0.22);border-radius:8px;padding:12px 16px;margin-bottom:12px;">
+              <div class="settings-section-title" style="display:flex;justify-content:space-between;align-items:center;">
+                <span style="font-weight:700;color:var(--text-0);">v3.0 一键风控预设（以损定仓 R 模式）</span>
+                <span style="font-size:11px;color:var(--text-2);">当前: ${escapeHtml(settingsConfig.risk_preset || 'balanced')}</span>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+                <button type="button" class="preset-card ${settingsConfig.risk_preset==='conservative'?'active':''}" onclick="applyV3RiskPreset('conservative')" style="text-align:left;cursor:pointer;">
+                  <div class="preset-card-title">🛡️ 稳健防守</div>
+                  <div class="preset-card-desc">0.75R · 3x · 热力 2.5%</div>
+                </button>
+                <button type="button" class="preset-card ${(!settingsConfig.risk_preset || settingsConfig.risk_preset==='balanced')?'active':''}" onclick="applyV3RiskPreset('balanced')" style="text-align:left;cursor:pointer;">
+                  <div class="preset-card-title">⚖️ 均衡波段</div>
+                  <div class="preset-card-desc">1.25R · 5x · 热力 4.0%</div>
+                </button>
+                <button type="button" class="preset-card ${settingsConfig.risk_preset==='active'?'active':''}" onclick="applyV3RiskPreset('active')" style="text-align:left;cursor:pointer;">
+                  <div class="preset-card-title">⚡ 进取波段</div>
+                  <div class="preset-card-desc">2.0R · 8x · 热力 6.0%</div>
+                </button>
+              </div>
+            </div>
             <div class="settings-section" style="background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:14px 16px;margin-bottom:12px;">
               <div class="settings-section-title">
                 <span data-i18n="presetsTitle">${tr('presetsTitle')}</span>
@@ -2798,10 +2818,10 @@ async function openSettings() {
               </div>
             </div>
 
-            <details class="settings-advanced-details" open>
+            <details class="settings-advanced-details">
               <summary class="settings-advanced-summary">
-                <span>▼ <span data-i18n="advancedQuantTitle">${tr('advancedQuantTitle')}</span></span>
-                <small style="color:var(--text-2);font-weight:normal">18 项底层策略与仓位参数</small>
+                <span>▸ <span data-i18n="advancedQuantTitle">${tr('advancedQuantTitle')}</span></span>
+                <small style="color:var(--text-2);font-weight:normal">18 项底层策略与仓位参数（默认折叠）</small>
               </summary>
               <div class="settings-advanced-content">
                 <div class="settings-section" style="margin-bottom:10px;background:rgba(255,255,255,0.02)">

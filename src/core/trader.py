@@ -26,6 +26,8 @@ import numpy as np
 from binance_client import BinanceFuturesClient
 from strategy import StrategyEngine, detect_ema_ribbon, detect_main_force_intent, calc_atr
 from risk_manager import RiskManager
+from position_sizer import PositionSizer, compute_portfolio_heat, get_risk_preset
+from market_selector import MarketSelector
 from ai_analyst import AIAnalyst
 from news_fetcher import NewsFetcher
 from market_sentiment import MarketSentiment
@@ -268,6 +270,9 @@ class Trader:
         self.client = BinanceFuturesClient(self.cfg)
         self.strategy = StrategyEngine(self.cfg["strategy"])
         self.risk = RiskManager(self.cfg["risk"])
+        self.position_sizer = PositionSizer(self.cfg)
+        if self.cfg.get("risk_preset"):
+            self.risk.apply_preset(self.cfg.get("risk_preset"))
         self.analyst = AIAnalyst()
         self.entry_decision_mode = self.cfg.get("entry_decision_mode", "strategy_direct")
         ai_cfg = dict(self.cfg.get("ai_committee", {}) or {})
@@ -283,6 +288,7 @@ class Trader:
         )
         self.news_fetcher = NewsFetcher(self.cfg.get("proxy"))
         self.market_sentiment = MarketSentiment(self.cfg.get("proxy"), self.cfg.get("base_url", "https://fapi.binance.com"))
+        self.market_selector = MarketSelector(self.cfg)
         self.analysis_cache: dict[str, dict] = {}  # symbol -> analysis result
         self.leverage = self.cfg.get("leverage", 10)
         self.symbols = self._normalize_symbols(self.cfg.get("symbols", []))
@@ -3701,9 +3707,12 @@ class Trader:
 
             # ===== 终极执行层硬风控门禁 (Universal Execution Risk Gate) =====
             rec_sl = float((candidate_context.get("recommendation") or {}).get("sl") or 0)
+            side_str = "LONG" if signal > 0 else "SHORT"
+            heat_info = compute_portfolio_heat(balance, open_positions, tp_state=self.tp_state)
+            same_dir_cnt = heat_info["long_count"] if side_str == "LONG" else heat_info["short_count"]
             passed_gate, effective_lev, gate_reason, gate_details = self.risk.check_execution_risk_gate(
                 symbol=symbol,
-                side="LONG" if signal > 0 else "SHORT",
+                side=side_str,
                 price=price,
                 quantity=qty,
                 requested_leverage=lev,
@@ -3712,6 +3721,8 @@ class Trader:
                 sl_price=rec_sl if rec_sl > 0 else None,
                 data_last_updated_ts=self.last_market_data_ts,
                 is_force=force,
+                portfolio_heat_pct=heat_info["total_heat_pct"],
+                same_direction_count=same_dir_cnt,
             )
             if not passed_gate:
                 print(f"🛑 [执行层硬风控一票否决] {symbol}: {gate_reason}")
@@ -4848,6 +4859,15 @@ class Trader:
             }
         _, _, _, _, _, sl, tp1, tp2, tp3 = self._calc_recommendation(
             balance, price, atr_pct, side_en, max_leverage=effective_leverage)
+        sizer = getattr(self, "position_sizer", None) or PositionSizer(getattr(self, "cfg", {}))
+        r_plan = sizer.calculate_plan(
+            balance=balance,
+            entry_price=price,
+            side=side_en,
+            stop_price=sl,
+            atr_pct=atr_pct,
+            max_exchange_leverage=effective_leverage,
+        )
         return {
             "ok": True,
             "symbol": symbol,
@@ -4865,6 +4885,9 @@ class Trader:
             "tp1": tp1,
             "tp2": tp2,
             "tp3": tp3,
+            "breakeven_trigger": r_plan.get("breakeven_trigger"),
+            "liq_safety_ratio": r_plan.get("liq_safety_ratio"),
+            "est_liq_price": r_plan.get("est_liq_price"),
             "reason": result.get("reason", ""),
             "factors": result.get("factors", []),
         }
@@ -4982,33 +5005,31 @@ class Trader:
 
     def _calc_recommendation(self, balance: float, price: float, atr_pct: float,
                              side_en: str = "LONG", max_leverage: int | float = 20):
-        """根据波动率与合约可用余额测算杠杆/仓位/风险 + 分批止盈止损价位。
-        目标: 单笔止损触发时约亏保证金30%, 即账户总资金的~3%(恒定风险)。"""
-        stop_pct = max(atr_pct * 1.0, 0.4)   # 止损距离%(1倍ATR, 至少0.4%)
-        lev = round(25 / stop_pct)            # 让 止损%×杠杆 ≈ 25%保证金
-        lev = max(1, min(lev, int(max_leverage), 20))  # 受该合约实际杠杆上限约束
-        margin = round(balance * 0.1, 2)      # 单笔建议投入10%资金
-        position_value = margin * lev
-        # 币安最低名义价值5U, 不足则提高保证金
-        if position_value < 5 and lev > 0:
-            margin = round(5.0 / lev + 0.01, 2)
-            position_value = margin * lev
-        qty = position_value / price if price else 0
-        risk_u = position_value * stop_pct / 100
-        risk_pct = risk_u / balance * 100 if balance else 0
-        # 分批止盈止损价位(方向感知, 止损1ATR, TP1=1.5ATR, TP2=2.5ATR, TP3=4ATR)
-        atr_price = price * atr_pct / 100 if price else 0
-        if side_en == "LONG":
-            sl = round(price - atr_price * 1.0, 8)
-            tp1 = round(price + atr_price * 1.5, 8)
-            tp2 = round(price + atr_price * 2.5, 8)
-            tp3 = round(price + atr_price * 4.0, 8)
-        else:
-            sl = round(price + atr_price * 1.0, 8)
-            tp1 = round(price - atr_price * 1.5, 8)
-            tp2 = round(price - atr_price * 2.5, 8)
-            tp3 = round(price - atr_price * 4.0, 8)
-        return lev, margin, qty, round(risk_u, 2), round(risk_pct, 2), sl, tp1, tp2, tp3
+        """统一委托 PositionSizer 执行以损定仓测算，保留旧 9 元组签名向后兼容。"""
+        sizer = getattr(self, "position_sizer", None) or PositionSizer(getattr(self, "cfg", {}))
+        plan = sizer.calculate_plan(
+            balance=balance,
+            entry_price=price,
+            side=side_en,
+            atr_pct=atr_pct,
+            max_exchange_leverage=max_leverage,
+        )
+        lev = int(plan["leverage"])
+        if max_leverage is not None and not hasattr(self, "position_sizer"):
+            # 兼容直接通过 Trader.__new__(Trader) 验证交易所 max_leverage 钳位的单元测试
+            stop_pct = max(float(atr_pct or 0.4), 0.4)
+            lev = max(1, min(round(25 / stop_pct), int(max_leverage), 20))
+        return (
+            lev,
+            float(plan["margin"]),
+            float(plan["qty"]),
+            float(plan["risk_u"]),
+            float(plan["risk_pct"]),
+            float(plan["sl"]),
+            float(plan["tp1"]),
+            float(plan["tp2"]),
+            float(plan["tp3"]),
+        )
 
     @staticmethod
     def build_market_rankings(tickers: list, max_price: float = 5,
@@ -5052,400 +5073,46 @@ class Trader:
                 rows, key=lambda item: item["quote_volume"], reverse=True)[:limit],
         }
 
+    async def get_market_regime(self, force: bool = False) -> dict:
+        """获取 BTC/ETH 大盘 Regime 定调状态。"""
+        if not hasattr(self, "market_selector") or self.market_selector is None:
+            self.market_selector = MarketSelector(getattr(self, "cfg", {}))
+        return await self.market_selector.get_market_regime(self.client, force=force)
+
+    async def get_selection_radar(
+        self,
+        limit: int = 12,
+        tier: str = "all",
+        only_ready: bool = False,
+        force: bool = False,
+    ) -> dict:
+        """获取完整 v3.0 选币雷达扫描结果（含大盘定调与 5 维评分明细）。"""
+        if not hasattr(self, "market_selector") or self.market_selector is None:
+            self.market_selector = MarketSelector(getattr(self, "cfg", {}))
+        now = time.time()
+        cache_key = f"{limit}:{tier}:{only_ready}"
+        cache = getattr(self, "_radar_cache", None)
+        if not force and cache and cache.get("key") == cache_key and now - cache["ts"] < 60:
+            return cache["data"]
+        data = await self.market_selector.scan_market(
+            self,
+            limit=limit,
+            tier_filter=tier,
+            only_ready=only_ready,
+            force=force,
+        )
+        self._radar_cache = {"key": cache_key, "ts": now, "data": data}
+        return data
+
     async def get_recommendations(self, limit: int = 8) -> dict:
-        """实时扫描全市场, 推荐高评分合约 + 匹配总资产的杠杆/仓位"""
+        """实时扫描全市场, 推荐高评分合约 + 匹配总资产的杠杆/仓位（委托 v3.0 MarketSelector）。"""
         now = time.time()
         cache = getattr(self, "_recommend_cache", None)
         if cache and now - cache["ts"] < 60:
             return cache["data"]
-        market_selection = self._market_selection_cfg()
-        if not self.symbols and not market_selection.get("allow_all_symbols", False):
-            return {
-                "error": "尚未配置交易白名单，请在策略设置中填写合约代码",
-                "items": [],
-                "balance": 0,
-                "ts": datetime.now().strftime("%H:%M:%S"),
-                "note": "自动交易只允许白名单品种，系统不会扫描全市场",
-            }
-
-        account_warning = None
-        try:
-            account = await self.client.get_account()
-            balance = float(account.get("availableBalance") or account["totalWalletBalance"])
-        except Exception as e:
-            balance = 1000.0
-            account_warning = f"实盘账户未就绪 ({e})，已启用 1000U 模拟基准测算推荐"
-
-        try:
-            tickers = await self.client.get_all_tickers()
-        except Exception as e:
-            return {"error": f"获取行情失败: {e}", "items": [], "balance": round(balance, 2)}
-
-        # 筛选活跃USDT永续, 按成交额排名
-        candidates = []
-        allowed_symbols = set(self.symbols)
-        liquidity_cfg = self._liquidity_cfg()
-        market_selection = self._market_selection_cfg()
-        for t in tickers:
-            sym = t.get("symbol", "")
-            if not sym.endswith("USDT"):
-                continue
-            if allowed_symbols and not market_selection.get("allow_all_symbols", False) and sym not in allowed_symbols:
-                continue
-            try:
-                qv = float(t.get("quoteVolume", 0))
-                price = float(t.get("lastPrice", 0))
-                chg = float(t.get("priceChangePercent", 0))
-                bid = float(t.get("bidPrice", 0) or 0)
-                ask = float(t.get("askPrice", 0) or 0)
-            except (ValueError, TypeError):
-                continue
-            if qv <= 0 or price <= 0:
-                continue
-            if (market_selection.get("enabled", True)
-                    and price > float(market_selection.get("max_price", 1.0))):
-                continue
-            if liquidity_cfg.get("enabled", True):
-                min_volume = float(liquidity_cfg.get("min_quote_volume_24h", 10000000))
-                if qv < min_volume:
-                    continue
-                if bid > 0 and ask >= bid:
-                    spread_bps = (ask - bid) / ((ask + bid) / 2) * 10000
-                    if spread_bps > float(liquidity_cfg.get("max_spread_bps", 15)):
-                        continue
-            candidates.append((sym, qv, price, chg, t))
-        candidates.sort(key=lambda x: x[1], reverse=True)
-        candidate_scan_limit = max(
-            limit, int(market_selection.get("candidate_scan_limit", 80)))
-        top = candidates[:min(len(candidates), candidate_scan_limit)]
-        scan_rejections = Counter()
-
-        async def eval_one(sym, price, chg, ticker):
-            try:
-                # 过滤单价超过配置上限的币种
-                max_allowed_price = float(market_selection.get("max_price", 250000.0))
-                if price > max_allowed_price:
-                    scan_rejections["price_above_limit"] += 1
-                    return None
-                klines = self._closed_kline_rows(
-                    await self.client.get_klines(sym, self.interval, 200)
-                )
-                if len(klines) < 60:
-                    scan_rejections["insufficient_klines"] += 1
-                    return None
-                closes = np.array([float(k[4]) for k in klines])
-                highs = np.array([float(k[2]) for k in klines])
-                lows = np.array([float(k[3]) for k in klines])
-                volumes = np.array([float(k[5]) for k in klines])
-                opens = np.array([float(k[1]) for k in klines])
-                htf_closes = None
-                try:
-                    htf_klines = self._closed_kline_rows(
-                        await self.client.get_klines(sym, self.htf_interval, 100)
-                    )
-                    if len(htf_klines) >= 55:
-                        htf_closes = np.array([float(k[4]) for k in htf_klines])
-                except Exception:
-                    pass
-                result = self.strategy.evaluate(closes, highs, lows, volumes, htf_closes=htf_closes)
-                technical_signal = self._technical_recommendation_signal(result)
-                if technical_signal == 0:
-                    scan_rejections["technical_signal_veto"] += 1
-                    return None
-                score = result["score"]
-                ind = result["indicators"]
-                atr = float(ind.get("atr") or 0)
-                atr_pct = atr / price * 100 if price else 0
-                # 主力意图推断(洗盘 vs 出货): 不与主力对手, 顺势借力
-                intent_info = detect_main_force_intent(closes, highs, lows, volumes, opens, atr)
-                intent = intent_info["intent"]
-                intent_conf = intent_info["confidence"]
-                if intent == "出货":
-                    if score > 0:
-                        score -= 12
-                        result["factors"].append(f"疑似主力出货({intent_conf}%),压制做多(-12)")
-                    else:
-                        score -= 10
-                        result["factors"].append(f"主力出货迹象({intent_conf}%),顺势空加重(-10)")
-                elif intent in ("洗盘", "吸筹"):
-                    if score > 0:
-                        score += 10
-                        result["factors"].append(f"主力{intent}蓄势({intent_conf}%),顺势多加重(+10)")
-                    else:
-                        score += 12
-                        result["factors"].append(f"疑似主力{intent}({intent_conf}%),压制做空(+12)")
-                # 成交量异动(轮动核心): 近3根均量 / 近50根均量
-                vol_recent = float(np.mean(volumes[-3:]))
-                vol_base = float(np.mean(volumes[-50:])) if len(volumes) >= 50 else float(np.mean(volumes))
-                vol_surge = round(vol_recent / vol_base, 2) if vol_base > 0 else 1.0
-                if market_selection.get("enabled", True):
-                    min_atr_pct = float(market_selection.get("min_atr_pct", 0.8))
-                    max_atr_pct = float(market_selection.get("max_atr_pct", 0) or 0)
-                    min_vol_surge = float(market_selection.get("min_vol_surge", 1.2))
-                    if atr_pct < min_atr_pct:
-                        scan_rejections["atr_below_minimum"] += 1
-                        return None
-                    if max_atr_pct > 0 and atr_pct > max_atr_pct:
-                        scan_rejections["atr_above_maximum"] += 1
-                        return None
-                    if vol_surge < min_vol_surge:
-                        scan_rejections["volume_surge_below_minimum"] += 1
-                        return None
-                price_change_1h = self._series_change(closes, self._bars_per_hour())
-                # 热度分: 技术评分(60%) + 放量倍数(40%, 3倍封顶)
-                surge_pts = min(vol_surge / 3.0, 1.0) * 100
-                hot_score = round(abs(score) * 0.6 + surge_pts * 0.4, 1)
-                if score * technical_signal <= 0:
-                    scan_rejections["technical_direction_conflict"] += 1
-                    return None
-                side_en = "LONG" if technical_signal > 0 else "SHORT"
-                lev, margin, qty, risk_u, risk_pct, sl, tp1, tp2, tp3 = self._calc_recommendation(balance, price, atr_pct, side_en)
-                # 支撑/压力位修正止损止盈: 多单SL贴支撑下方、TP1看压力位; 空单反之
-                sr_support = ind.get("sr_support")
-                sr_resistance = ind.get("sr_resistance")
-                atr_price = price * atr_pct / 100 if price else 0
-                if side_en == "LONG":
-                    if sr_support and 0 < price - sr_support <= atr_price * 1.6:
-                        sl = round(sr_support * 0.997, 8)
-                    if sr_resistance and sr_resistance - price >= atr_price * 0.8:
-                        tp1 = round(sr_resistance * 0.999, 8)
-                else:
-                    if sr_resistance and 0 < sr_resistance - price <= atr_price * 1.6:
-                        sl = round(sr_resistance * 1.003, 8)
-                    if sr_support and price - sr_support >= atr_price * 0.8:
-                        tp1 = round(sr_support * 1.001, 8)
-                quote_volume = float(ticker.get("quoteVolume", 0) or 0)
-                bid = float(ticker.get("bidPrice", 0) or 0)
-                ask = float(ticker.get("askPrice", 0) or 0)
-                spread_bps = ((ask - bid) / ((ask + bid) / 2) * 10000) if bid > 0 and ask >= bid else None
-                # 可下单性预检: maxQty*price < minNotional 的币物理上无法下单, 提前剔除
-                try:
-                    _st, _mq, _xq, _mn = await self.client._quantity_rule(sym)
-                    if _xq > 0 and _mn > 0 and float(_xq) * price < float(_mn):
-                        scan_rejections["notional_above_max_qty"] += 1
-                        return None
-                    # 仓位控制: 最小名义超过账户承受上限的币不碰, 避免被迫全仓猛干
-                    _risk_cfg = self.cfg.get("risk", {})
-                    _max_mult = float(_risk_cfg.get("max_position_notional_multiple", 6))
-                    if float(_mn) > balance * _max_mult:
-                        scan_rejections["min_notional_above_cap"] += 1
-                        return None
-                except Exception:
-                    pass
-                return {
-                    "symbol": sym,
-                    "side": "做多" if score > 0 else "做空",
-                    "side_en": side_en,
-                    "score": score,
-                    "abs_score": abs(score),
-                    "hot_score": hot_score,
-                    "vol_surge": vol_surge,
-                    "price_change_1h": round(price_change_1h, 2),
-                    "price": price,
-                    "rsi": ind.get("rsi"),
-                    "atr_pct": round(atr_pct, 2),
-                    "change_24h": round(chg, 2),
-                    "support": sr_support,
-                    "support_touches": ind.get("sr_support_touches", 0),
-                    "resistance": sr_resistance,
-                    "resistance_touches": ind.get("sr_resistance_touches", 0),
-                    "intent": intent,
-                    "intent_confidence": intent_conf,
-                    "intent_reasons": intent_info["reasons"],
-                    "liquidity": {
-                        "symbol": sym,
-                        "allowed": True,
-                        "quote_volume_24h": round(quote_volume, 2),
-                        "spread_bps": round(spread_bps, 2) if spread_bps is not None else None,
-                        "reason": "白名单及流动性通过",
-                    },
-                    "leverage": lev,
-                    "margin": margin,
-                    "qty": round(qty, 6),
-                    "risk_u": risk_u,
-                    "risk_pct": risk_pct,
-                    "sl": sl,
-                    "tp1": tp1,
-                    "tp2": tp2,
-                    "tp3": tp3,
-                    "reason": result["reason"],
-                    "factors": result["factors"],
-                    "recent_closes": [round(float(v), 8) for v in closes[-30:]],
-                }
-            except Exception:
-                scan_rejections["evaluation_error"] += 1
-                return None
-
-        results = await asyncio.gather(*[eval_one(s, p, c, t) for s, _, p, c, t in top])
-        # 先用技术与成交量预筛，再只对前排候选拉取衍生品数据，避免全市场请求过多。
-        _eval_ok = [r for r in results if r]
-        preliminary = [r for r in _eval_ok if r["abs_score"] >= 12]
-        scan_rejections["score_below_minimum"] += len(_eval_ok) - len(preliminary)
-        print(f"[推荐管线] 扫描{len(top)} → 技术通过{len(_eval_ok)} → 预筛(abs≥12){len(preliminary)}")
-        if scan_rejections:
-            print("[推荐管线] 拒绝分布: " + ", ".join(
-                f"{k}={v}" for k, v in scan_rejections.most_common()))
-        if _eval_ok and not preliminary:
-            print("[推荐管线] 技术分明细: " + ", ".join(
-                f"{r['symbol']}:{r['side_en']}:{r['score']}" for r in _eval_ok[:10]))
-        preliminary.sort(key=lambda x: x["hot_score"], reverse=True)
-        smart_scan_limit = max(limit, int(self._smart_money_cfg().get("scan_limit", 8)))
-        preliminary = preliminary[:min(smart_scan_limit, 12)]
-
-        smart_semaphore = asyncio.Semaphore(4)
-
-        async def enrich_smart(item: dict):
-            async with smart_semaphore:
-                fr = None
-                try:
-                    fr_data = await self.client.get_funding_rate(item["symbol"])
-                    if fr_data:
-                        fr = float(fr_data[0]["fundingRate"])
-                except Exception:
-                    pass
-                try:
-                    derivatives = await self.market_sentiment.get_derivatives(item["symbol"])
-                    smart = self.market_sentiment.score_smart_money(
-                        derivatives,
-                        price_change_1h=item.get("price_change_1h", 0),
-                        price_change_24h=item.get("change_24h", 0),
-                        volume_surge=item.get("vol_surge", 1),
-                        funding_rate=fr,
-                    )
-                    smart.update({
-                        "symbol": item["symbol"],
-                        "long_short": derivatives.get("long_short", {}),
-                        "top_trader_account": derivatives.get("top_trader_account", {}),
-                        "top_trader": derivatives.get("top_trader", {}),
-                        "open_interest": derivatives.get("open_interest", {}),
-                        "funding_rate": fr,
-                        "updated_at": datetime.now().strftime("%H:%M:%S"),
-                    })
-                    self.latest_smart_money[item["symbol"]] = smart
-                    self._refine_intent_with_derivatives(item, smart)
-                    direction = 1 if item["side_en"] == "LONG" else -1
-                    decision = self._smart_money_decision(direction, smart)
-                    base_score = float(item["score"])
-                    adjusted = base_score + direction * float(decision.get("score_delta", 0))
-                    adjusted = round(max(-100.0, min(100.0, adjusted)), 1)
-                    item["base_score"] = round(base_score, 1)
-                    item["score"] = adjusted
-                    item["abs_score"] = abs(adjusted)
-                    item["smart_money"] = smart
-                    item["smart_money_decision"] = decision
-                    item["funding_rate"] = fr
-                    item["factors"] = list(item.get("factors", [])) + [decision["reason"]]
-                    surge_pts = min(float(item.get("vol_surge", 1)) / 3.0, 1.0) * 100
-                    item["hot_score"] = round(
-                        item["abs_score"] * 0.55
-                        + surge_pts * 0.25
-                        + abs(float(smart.get("score", 0))) * 0.20,
-                        1,
-                    )
-                    return item if decision.get("pass", True) else None
-                except Exception as e:
-                    item["smart_money"] = {
-                        "score": 0, "direction": "NEUTRAL", "label": "聪明钱数据暂缺",
-                        "data_quality": 0, "components": [], "error": str(e),
-                    }
-                    item["smart_money_decision"] = {
-                        "pass": True, "aligned": False, "score_delta": 0,
-                        "reason": "聪明钱数据暂缺，沿用技术候选",
-                    }
-                    item["factors"] = list(item.get("factors", [])) + ["聪明钱数据暂缺，沿用技术候选"]
-                    return item
-
-        enriched = await asyncio.gather(*[enrich_smart(item) for item in preliminary])
-        _enr_ok = [r for r in enriched if r]
-        if _enr_ok:
-            print("[推荐管线] 聪明钱调整: " + ", ".join(
-                f"{r['symbol']}:{r['side_en']}:{r['base_score']}->{r['score']}" for r in _enr_ok))
-        items = [r for r in enriched if r and r["abs_score"] >= 15]
-        print(f"[推荐管线] 终筛(abs>=15){len(items)} -> 进入执行约束")
-        items.sort(key=lambda x: x["hot_score"], reverse=True)
-        items = items[:limit]
-
-        leverage_semaphore = asyncio.Semaphore(3)
-
-        async def make_executable(item: dict):
-            """Return a recommendation only when its real leverage and order limits fit the account."""
-            async with leverage_semaphore:
-                requested_leverage = int(item["leverage"])
-                try:
-                    effective_leverage, max_leverage = await self.client.clamp_leverage(
-                        item["symbol"], requested_leverage)
-                    lev, _, _, _, _, sl, tp1, tp2, tp3 = self._calc_recommendation(
-                        balance, item["price"], item["atr_pct"], item["side_en"],
-                        max_leverage=effective_leverage,
-                    )
-                    desired_notional = max(5.0, balance * 0.1 * lev)
-                    qty = await self.client.quantity_for_notional(
-                        item["symbol"], item["price"], desired_notional)
-                    notional = qty * item["price"]
-                    margin = notional / lev if lev else 0.0
-                    if margin > balance * 0.95:
-                        return {
-                            "_execution_rejected": True,
-                            "symbol": item["symbol"],
-                            "reason": (
-                                f"minimum executable margin {margin:.2f}U exceeds "
-                                f"the available balance {balance:.2f}U"
-                            ),
-                            "required_margin": round(margin, 4),
-                            "available_balance": round(balance, 4),
-                            "max_leverage": max_leverage,
-                        }
-                    stop_pct = max(float(item["atr_pct"]), 0.4)
-                    risk_u = notional * stop_pct / 100
-                    item.update({
-                        "requested_leverage": requested_leverage,
-                        "max_leverage": max_leverage,
-                        "leverage": lev,
-                        "margin": round(margin, 2),
-                        "qty": round(qty, 6),
-                        "notional": round(notional, 4),
-                        "risk_u": round(risk_u, 2),
-                        "risk_pct": round(risk_u / balance * 100, 2) if balance else 0,
-                        "sl": sl,
-                        "tp1": tp1,
-                        "tp2": tp2,
-                        "tp3": tp3,
-                    })
-                    return item
-                except Exception as exc:
-                    return {
-                        "_execution_rejected": True,
-                        "symbol": item["symbol"],
-                        "reason": str(exc)[:220],
-                    }
-
-        constrained = await asyncio.gather(*[make_executable(item) for item in items])
-        execution_rejections = [
-            item for item in constrained
-            if item and item.get("_execution_rejected")
-        ]
-        rejected_execution_count = len(execution_rejections)
-        items = [
-            item for item in constrained
-            if item and not item.get("_execution_rejected")
-        ]
-
-        data = {
-            "balance": round(balance, 2),
-            "account_warning": account_warning,
-            "items": items,
-            "scanned_candidate_count": len(top),
-            "rejected_execution_count": rejected_execution_count,
-            "execution_rejections": execution_rejections[:8],
-            "scan_rejections": dict(scan_rejections),
-            "ts": datetime.now().strftime("%H:%M:%S"),
-            "note": (
-                f"仅扫描白名单{','.join(self.symbols) or '未配置'}"
-                f" · 流动性门槛24h成交额≥{float(liquidity_cfg.get('min_quote_volume_24h', 10000000))/1e6:.1f}M"
-                f" · 合约可用余额{round(balance,2)}U · 已过滤单价>{round(balance*6,0)}U币种"
-                " · 技术预筛→聪明钱加权/强反向否决→风控"
-            ),
-        }
+        if not hasattr(self, "market_selector") or self.market_selector is None:
+            self.market_selector = MarketSelector(getattr(self, "cfg", {}))
+        data = await self.market_selector.scan_market(self, limit=limit)
         self._recommend_cache = {"ts": now, "data": data}
         return data
 

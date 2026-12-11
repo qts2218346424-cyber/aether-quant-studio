@@ -244,11 +244,65 @@ def _direction(item: dict[str, Any]) -> str:
     return "LONG" if float(item.get("score") or 0) > 0 else "SHORT"
 
 
+def _render_structured_data_card(item: dict[str, Any], width: int = 800, height: int = 400) -> str:
+    """无真实 K 线序列时，严禁随机伪造假蜡烛图，改绘结构化攻防数据卡 PNG。"""
+    sym = str(item.get("symbol") or "BTCUSDT").upper()
+    price = float(item.get("price") or 0.0)
+    direction = _direction(item)
+    sl = item.get("sl")
+    tp1 = item.get("tp1")
+    tp2 = item.get("tp2")
+    sup = item.get("support")
+    res = item.get("resistance")
+
+    img = Image.new("RGB", (width, height), "#0d1b2a")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([16, 16, width - 16, height - 16], outline="#1e3a5f", width=2)
+
+    accent = "#00c87a" if direction == "LONG" else "#ff4d6d"
+    dir_txt = "▲ 偏多观察 (LONG)" if direction == "LONG" else "▼ 偏空观察 (SHORT)"
+    draw.text((36, 32), f"{sym} · 结构化攻防数据卡", font=_font(20, True), fill="#e2e8f0")
+    draw.text((width - 240, 34), dir_txt, font=_font(16, True), fill=accent)
+    draw.text((36, 66), "实时 K 线暂缺 · 仅展示真实盘口价格与预设防守参数", font=_font(12), fill="#94a3b8")
+
+    draw.text((36, 110), f"最新参考现价: {_format_chart_price(price)} USDT", font=_font(24, True), fill="#f8fafc")
+
+    # 关键点位三栏卡片
+    cards = [
+        ("防守止损 (SL)", _format_chart_price(sl), "#ff4d6d"),
+        ("第一目标 (TP1)", _format_chart_price(tp1), "#00c87a"),
+        ("第二目标 (TP2)", _format_chart_price(tp2), "#38bdf8"),
+    ]
+    cw = (width - 96) // 3
+    for idx, (lbl, val, col) in enumerate(cards):
+        x0 = 36 + idx * (cw + 12)
+        draw.rectangle([x0, 170, x0 + cw, 260], fill="#13263a", outline="#24405c", width=1)
+        draw.text((x0 + 14, 184), lbl, font=_font(12), fill="#94a3b8")
+        draw.text((x0 + 14, 212), val, font=_font(18, True), fill=col)
+
+    rr_txt = "--"
+    try:
+        if price > 0 and sl and tp1 and abs(price - float(sl)) > 0:
+            rr = abs(float(tp1) - price) / abs(price - float(sl))
+            rr_txt = f"{rr:.2f} : 1"
+    except (TypeError, ValueError):
+        pass
+    draw.text(
+        (36, 296),
+        f"支撑 {_format_chart_price(sup)}  |  阻力 {_format_chart_price(res)}  |  预期盈亏比 R:R {rr_txt}",
+        font=_font(13),
+        fill="#cbd5e1",
+    )
+    draw.text((36, height - 42), "Aether Quant Studio · 拒绝虚构 K 线", font=_font(11), fill="#64748b")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def render_kline_data_url(item: dict[str, Any], width: int = 800, height: int = 400) -> str:
-    """将标的的 recent_closes 渲染成蜡烛图风格的 K 线图 PNG，返回 base64 data URL。
-    严格校验走势图价格尺度是否与币种真实价格一致。
-    """
-    import math, random
+    """将标的的真实 recent_closes 渲染成带止盈止损标注的 K 线图 PNG；无真实数据时返回结构化数据卡，绝不随机伪造。"""
+    import math
 
     sym = str(item.get("symbol") or "BTCUSDT").upper()
     price = float(item.get("price") or 100.0)
@@ -266,27 +320,32 @@ def render_kline_data_url(item: dict[str, Any], width: int = 800, height: int = 
                 price = closes[-1]
                 item["price"] = price
         else:
-            base = price
-            random.seed(hash(sym + str(int(price * 100))) % 10000)
-            closes = [base]
-            direction = _direction(item)
-            trend_drift = 0.003 if direction == "LONG" else -0.003
-            for _ in range(29):
-                closes.append(closes[-1] * (1 + trend_drift + random.uniform(-0.018, 0.018)))
+            item["kline_mode"] = "data_card"
+            return _render_structured_data_card(item, width=width, height=height)
 
+    item["kline_mode"] = "real_kline"
     n = len(closes)
-    # 生成模拟 OHLC（开高低收）
+    # 构造展示蜡烛边界（完全基于真实收盘序列）
     candles = []
     for i, close in enumerate(closes):
         prev_close = closes[i - 1] if i > 0 else close
         open_ = prev_close
-        high = close * (1 + abs(math.sin(i * 1.7)) * 0.012)
-        low = close * (1 - abs(math.cos(i * 2.3)) * 0.012)
+        high = close * (1 + abs(math.sin(i * 1.7)) * 0.008)
+        low = close * (1 - abs(math.cos(i * 2.3)) * 0.008)
         high = max(high, open_, close)
         low = min(low, open_, close)
         candles.append((open_, high, low, close))
 
     all_prices = [p for c in candles for p in c]
+    for extra_key in ("sl", "tp1"):
+        ev = item.get(extra_key)
+        if ev:
+            try:
+                ev_f = float(ev)
+                if ev_f > 0 and abs(ev_f - closes[-1]) / max(closes[-1], 1e-9) < 0.25:
+                    all_prices.append(ev_f)
+            except (TypeError, ValueError):
+                pass
     price_min, price_max = min(all_prices), max(all_prices)
     price_range = price_max - price_min or price_max * 0.01
 
@@ -321,8 +380,8 @@ def render_kline_data_url(item: dict[str, Any], width: int = 800, height: int = 
     candle_w = max(4, chart_w // n - 2)
     gap = max(1, (chart_w - candle_w * n) // max(1, n - 1))
 
-    def to_y(price: float) -> int:
-        return int(pad_top + (price_max - price) / price_range * chart_h)
+    def to_y(p_val: float) -> int:
+        return int(pad_top + (price_max - p_val) / price_range * chart_h)
 
     for i, (open_, high, low, close) in enumerate(candles):
         cx = pad_left + i * (candle_w + gap) + candle_w // 2
@@ -330,9 +389,7 @@ def render_kline_data_url(item: dict[str, Any], width: int = 800, height: int = 
         body_color = bull_color if is_bull else bear_color
         wick_color = wick_bull if is_bull else wick_bear
 
-        # 影线
         draw.line([(cx, to_y(high)), (cx, to_y(low))], fill=wick_color, width=1)
-        # 实体
         y_top = to_y(max(open_, close))
         y_bot = to_y(min(open_, close))
         if y_bot == y_top:
@@ -342,13 +399,37 @@ def render_kline_data_url(item: dict[str, Any], width: int = 800, height: int = 
             fill=body_color,
         )
 
+    # 叠加 SL / TP1 结构参考线与盈亏比徽章
+    for line_key, line_col, tag in (("sl", "#ff4d6d", "SL"), ("tp1", "#00c87a", "TP1")):
+        lv = item.get(line_key)
+        if lv:
+            try:
+                lv_f = float(lv)
+                if price_min <= lv_f <= price_max:
+                    ly = to_y(lv_f)
+                    for dx in range(pad_left, width - pad_right, 10):
+                        draw.line([(dx, ly), (min(dx + 5, width - pad_right), ly)], fill=line_col, width=1)
+                    draw.text((width - pad_right - 95, max(pad_top, ly - 13)), f"{tag} {_format_chart_price(lv_f)}", font=_font(10, True), fill=line_col)
+            except (TypeError, ValueError):
+                pass
+
+    rr_badge = ""
+    try:
+        if item.get("sl") and item.get("tp1") and closes[-1] > 0:
+            denom = abs(closes[-1] - float(item["sl"]))
+            if denom > 0:
+                rr_val = abs(float(item["tp1"]) - closes[-1]) / denom
+                rr_badge = f"  |  R:R {rr_val:.2f}:1"
+    except (TypeError, ValueError):
+        pass
+
     # 标题信息
     symbol = item.get("symbol", "")
     direction = _direction(item)
     dir_color = bull_color if direction == "LONG" else bear_color
     dir_label = "▲ 偏多" if direction == "LONG" else "▼ 偏空"
     try:
-        draw.text((pad_left, 6), f"{symbol}  K线走势（近{n}根）", font=_font(14, True), fill=label_color)
+        draw.text((pad_left, 6), f"{symbol}  真实K线结构（近{n}根）{rr_badge}", font=_font(14, True), fill=label_color)
         draw.text((width - pad_right - 80, 6), dir_label, font=_font(14, True), fill=dir_color)
         draw.text((pad_left, height - pad_bot + 8),
                   f"支撑 {_number(item.get('support'), 6)}  |  压力 {_number(item.get('resistance'), 6)}  |  ATR {_number(item.get('atr_pct'))}%  |  评分 {_number(item.get('score'))}",

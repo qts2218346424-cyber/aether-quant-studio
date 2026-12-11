@@ -164,3 +164,27 @@ async def get_market_rankings(max_price: float = 5, limit: int = 20):
 async def get_recommend():
     """实时合约推荐 + 匹配总资产的杠杆/仓位"""
     return await get_trader().get_recommendations()
+
+
+@router.get("/api/selector/regime")
+async def get_selector_regime(force: bool = False):
+    """获取当前 BTC/ETH 大盘 Regime 定调状态与方向建议。"""
+    regime = await get_trader().get_market_regime(force=force)
+    return {"ok": True, **regime}
+
+
+@router.get("/api/selector/radar")
+async def get_selector_radar(
+    limit: int = 12,
+    tier: str = "all",
+    only_ready: bool = False,
+    force: bool = False,
+):
+    """获取 v3.0 选币雷达完整结果（含大盘定调、标的池分层与 5 维得分明细）。"""
+    safe_limit = max(1, min(30, int(limit)))
+    return await get_trader().get_selection_radar(
+        limit=safe_limit,
+        tier=tier,
+        only_ready=only_ready,
+        force=force,
+    )

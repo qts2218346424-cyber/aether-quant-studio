@@ -29,6 +29,9 @@ class RiskManager:
         self.max_total_notional_multiple = float(cfg.get("max_total_notional_multiple", 8.0))
         self.max_leverage_limit = int(cfg.get("max_leverage_limit", 20))  # 系统绝对杠杆硬顶
         self.max_data_staleness_seconds = float(cfg.get("max_data_staleness_seconds", 25.0))  # 行情最大允许延迟
+        self.max_portfolio_heat_pct = float(cfg.get("max_portfolio_heat_pct", 4.0))
+        self.max_same_direction_positions = int(cfg.get("max_same_direction_positions", 2))
+        self.risk_preset = str(cfg.get("risk_preset", "balanced"))
 
         # 每日亏损追踪
         self._daily_realized_pnl = 0.0
@@ -118,6 +121,19 @@ class RiskManager:
                 )
         return True, "OK"
 
+    def apply_preset(self, preset_name: str) -> dict[str, Any]:
+        """应用三档风控预设到执行层硬风控门禁。"""
+        from position_sizer import get_risk_preset
+        preset = get_risk_preset(preset_name)
+        self.risk_preset = preset["name"]
+        self.max_single_risk_pct = max(float(preset["risk_per_trade_pct"]), 1.5)
+        self.max_portfolio_heat_pct = float(preset["max_portfolio_heat_pct"])
+        self.max_same_direction_positions = int(preset["max_same_direction"])
+        self.max_positions = int(preset["max_positions"])
+        self.max_daily_loss_pct = float(preset["max_daily_loss_pct"])
+        self.max_leverage_limit = max(int(preset["max_leverage"]), 1)
+        return preset
+
     def check_execution_risk_gate(
         self,
         symbol: str,
@@ -130,6 +146,8 @@ class RiskManager:
         sl_price: float | None = None,
         data_last_updated_ts: float | None = None,
         is_force: bool = False,
+        portfolio_heat_pct: float | None = None,
+        same_direction_count: int | None = None,
     ) -> tuple[bool, int, str, dict[str, Any]]:
         """执行层统一硬风控门禁 (Universal Execution Risk Gate)。
         
@@ -222,6 +240,25 @@ class RiskManager:
                 return False, effective_leverage, (
                     f"单笔止损预计损失 {estimated_loss:.2f}U 超过单笔风险上限 "
                     f"{max_single_loss:.2f}U ({self.max_single_risk_pct}% 净值)"
+                ), details
+
+        # 11. 同方向并发仓位与组合总热力约束（仅当调用方传入时严格校验）
+        if same_direction_count is not None and not is_force and symbol not in active_symbols:
+            if int(same_direction_count) >= self.max_same_direction_positions:
+                return False, effective_leverage, (
+                    f"同方向持仓数已达上限 ({same_direction_count}/{self.max_same_direction_positions})"
+                ), details
+
+        if portfolio_heat_pct is not None and not is_force:
+            add_heat_pct = (
+                (float(quantity) * abs(price - sl_price) / balance * 100.0)
+                if (sl_price and sl_price > 0 and balance > 0)
+                else 0.0
+            )
+            if float(portfolio_heat_pct) + add_heat_pct > self.max_portfolio_heat_pct * 1.1:
+                return False, effective_leverage, (
+                    f"组合总止损热力将达 {float(portfolio_heat_pct) + add_heat_pct:.2f}%, "
+                    f"超过风控上限 {self.max_portfolio_heat_pct:.2f}%"
                 ), details
 
         return True, effective_leverage, "风控检查全部通过", details

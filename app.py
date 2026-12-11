@@ -59,7 +59,7 @@ async def lifespan(application: FastAPI):
 app = FastAPI(
     title="Aether Quant Studio · 苍穹量枢",
     description="个人量化玩具与币安合约多策略智能终端",
-    version="2.0.0",
+    version="3.0.0",
     lifespan=lifespan,
 )
 

@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="/static/css/04-modals-and-obsidian.css">
   <link rel="stylesheet" href="/static/css/05-theme-light-and-safety.css">
   <link rel="stylesheet" href="/static/css/06-aether-ui-polish.css">
+  <link rel="stylesheet" href="/static/css/07-v3-workspace.css">
 </head>
 <body>
 <script>try{if(localStorage.getItem('quant_theme')==='light'){document.body.classList.add('theme-light');document.documentElement.style.colorScheme='light';}else{document.documentElement.style.colorScheme='dark';}}catch(_){}</script>
@@ -36,6 +37,12 @@
       </div>
     </div>
     <span class="workspace-mode" style="font-size:11px;color:var(--text-2);padding:3px 8px;background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:6px" id="htf-label">高周期: --</span>
+    <nav class="v3-workspace-nav" id="v3-workspace-nav" role="tablist" aria-label="核心工作区切换">
+      <button type="button" class="v3-ws-tab" data-workspace="radar" role="tab" aria-selected="false" onclick="switchWorkspace('radar')">📡 选币雷达</button>
+      <button type="button" class="v3-ws-tab active" data-workspace="terminal" role="tab" aria-selected="true" onclick="switchWorkspace('terminal')">📈 看盘交易</button>
+      <button type="button" class="v3-ws-tab" data-workspace="risk" role="tab" aria-selected="false" onclick="switchWorkspace('risk')">🛡️ 仓位风控</button>
+      <button type="button" class="v3-ws-tab" data-workspace="content" role="tab" aria-selected="false" onclick="switchWorkspace('content')">✍️ 内容运营</button>
+    </nav>
   </div>
 
   <!-- 正中风控控制中枢胶囊 (急停 + 熔断 + Jev风控 + 自动交易) -->
@@ -142,7 +149,7 @@
   </div>
 </div>
 
-<div class="main">
+<div class="main" id="workspace-terminal">
   <!-- Stats Bar -->
   <div class="stats-bar">
     <div class="stat"><span class="label" data-i18n="balance">余额</span><span class="val" id="s-balance">--</span></div>
@@ -511,6 +518,162 @@
   </div>
 </div>
 
+<!-- Workspace 1: 📡 选币雷达 -->
+<section id="workspace-radar" class="v3-workspace-shell" aria-label="选币雷达工作区">
+  <div id="v3-regime-banner" class="v3-regime-banner">
+    <span class="v3-pill info">📡 等待大盘定调</span>
+    <div class="v3-muted">点击刷新雷达，自动识别 BTC/ETH 大盘 Regime 并按 5 维选币模型扫描可交易标的。</div>
+    <button type="button" class="v3-btn primary" onclick="loadV3Radar(true)">🔄 立即扫描全市场</button>
+  </div>
+  <div class="v3-radar-toolbar">
+    <div class="v3-filter-group">
+      <button type="button" class="v3-filter-chip v3-tier-chip active" onclick="setV3RadarTier('all', this)">全部层级</button>
+      <button type="button" class="v3-filter-chip v3-tier-chip" onclick="setV3RadarTier('TIER_1_CORE', this)">核心主流 (Tier 1)</button>
+      <button type="button" class="v3-filter-chip v3-tier-chip" onclick="setV3RadarTier('TIER_2_LIQUID', this)">高流波段 (Tier 2)</button>
+      <button type="button" class="v3-filter-chip v3-tier-chip" onclick="setV3RadarTier('TIER_3_ALT', this)">活跃弹性 (Tier 3)</button>
+    </div>
+    <div class="v3-filter-group">
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-1);cursor:pointer;">
+        <input type="checkbox" id="v3-radar-ready-only" onchange="toggleV3RadarReadyOnly(this.checked)">
+        <span>仅看可执行 (READY)</span>
+      </label>
+      <button type="button" class="v3-btn primary sm" onclick="loadV3Radar(true)">🔄 刷新雷达</button>
+    </div>
+  </div>
+  <div id="v3-radar-grid" class="v3-radar-grid">
+    <div class="v3-card v3-muted" style="grid-column:1/-1;text-align:center;padding:32px;">正在初始化选币雷达...</div>
+  </div>
+</section>
+
+<!-- Workspace 3: 🛡️ 仓位与风控 -->
+<section id="workspace-risk" class="v3-workspace-shell" aria-label="仓位与风控工作区">
+  <div class="v3-card">
+    <div class="v3-card-head">
+      <h2 class="v3-card-title">🎚️ 3 档风控预设（一键切换全系统 R 风险边界）</h2>
+      <span id="v3-preset-status" class="v3-muted">当前预设实时同步至执行层硬风控</span>
+    </div>
+    <div class="v3-preset-cards" id="v3-preset-cards">
+      <button type="button" class="v3-preset-card" data-preset="conservative" onclick="applyV3RiskPreset('conservative')">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong style="font-size:14px;color:var(--text-0);">🛡️ 稳健防守</strong>
+          <span class="v3-pill info">0.75R / 3x</span>
+        </div>
+        <div class="v3-muted">组合热力上限 2.5%，日损熔断 3%，最多 2 笔同向仓位。</div>
+      </button>
+      <button type="button" class="v3-preset-card active" data-preset="balanced" onclick="applyV3RiskPreset('balanced')">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong style="font-size:14px;color:var(--text-0);">⚖️ 均衡波段 · 推荐</strong>
+          <span class="v3-pill bull">1.25R / 5x</span>
+        </div>
+        <div class="v3-muted">组合热力上限 4.0%，日损熔断 5%，兼顾主流波段与资金利用率。</div>
+      </button>
+      <button type="button" class="v3-preset-card" data-preset="active" onclick="applyV3RiskPreset('active')">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong style="font-size:14px;color:var(--text-0);">⚡ 进取波段</strong>
+          <span class="v3-pill warn">2.0R / 8x</span>
+        </div>
+        <div class="v3-muted">组合热力上限 6.0%，日损熔断 7.5%，适合单边趋势高弹性出击。</div>
+      </button>
+    </div>
+  </div>
+
+  <div class="v3-risk-grid">
+    <div class="v3-card">
+      <div class="v3-card-head">
+        <h2 class="v3-card-title">🔥 组合止损热力与多空敞口</h2>
+        <button type="button" class="v3-btn sm" onclick="loadV3RiskWorkspace()">🔄 刷新对账</button>
+      </div>
+      <div class="v3-kpi-row" style="margin-bottom:14px;">
+        <div class="v3-kpi-box"><div class="v3-kpi-label">总止损热力</div><div class="v3-kpi-val" id="v3-risk-heat-pct">0% / 4%</div></div>
+        <div class="v3-kpi-box"><div class="v3-kpi-label">剩余可用预算</div><div class="v3-kpi-val" id="v3-risk-heat-rem">-- U</div></div>
+        <div class="v3-kpi-box"><div class="v3-kpi-label">净敞口倍数</div><div class="v3-kpi-val" id="v3-risk-net-exp">0x</div></div>
+        <div class="v3-kpi-box"><div class="v3-kpi-label">多空持仓分布</div><div class="v3-kpi-val" id="v3-risk-dir-cnt">多 0 / 空 0</div></div>
+      </div>
+      <div style="height:8px;border-radius:999px;background:rgba(148,163,184,0.18);overflow:hidden;margin-bottom:14px;">
+        <div id="v3-heat-bar-fill" style="height:100%;width:0%;background:#10b981;transition:width .25s ease;"></div>
+      </div>
+      <div id="v3-heat-positions"></div>
+    </div>
+
+    <div class="v3-card">
+      <div class="v3-card-head">
+        <h2 class="v3-card-title">🧮 以损定仓 (R-Multiple) 计算器</h2>
+        <span class="v3-muted">先定止损位，再反推数量与安全杠杆</span>
+      </div>
+      <div class="v3-form-grid" style="margin-bottom:12px;">
+        <div class="v3-field"><label>合约标的</label><input id="v3-calc-symbol" value="BTCUSDT" placeholder="BTCUSDT"></div>
+        <div class="v3-field"><label>方向</label><select id="v3-calc-side"><option value="LONG">做多 (LONG)</option><option value="SHORT">做空 (SHORT)</option></select></div>
+        <div class="v3-field"><label>计划入场价</label><input id="v3-calc-entry" type="number" step="any" placeholder="例如 85000"></div>
+        <div class="v3-field"><label>结构止损价 (1R)</label><input id="v3-calc-stop" type="number" step="any" placeholder="例如 83500"></div>
+        <div class="v3-field"><label>单笔风险预算 (%)</label><input id="v3-calc-risk" type="number" step="0.25" min="0.25" max="5" value="1.25"></div>
+        <div class="v3-field" style="justify-content:flex-end;"><button type="button" class="v3-btn primary" onclick="runV3RiskCalc()">计算最优 R 仓位</button></div>
+      </div>
+      <div id="v3-calc-result" class="v3-muted">输入入场价与止损价后，自动计算 1R 保本位、1.5R/2.5R 目标与强平安全倍数。</div>
+    </div>
+  </div>
+</section>
+
+<!-- Workspace 4: ✍️ 内容运营 -->
+<section id="workspace-content" class="v3-workspace-shell" aria-label="内容运营工作区">
+  <div class="v3-kpi-row">
+    <div class="v3-kpi-box"><div class="v3-kpi-label">公开观点胜率</div><div class="v3-kpi-val" id="v3-tr-winrate">0%</div></div>
+    <div class="v3-kpi-box"><div class="v3-kpi-label">累计兑现 R 倍数</div><div class="v3-kpi-val" id="v3-tr-total-r">+0 R</div></div>
+    <div class="v3-kpi-box"><div class="v3-kpi-label">活跃追踪中观点</div><div class="v3-kpi-val" id="v3-tr-active">0</div></div>
+    <div class="v3-kpi-box"><div class="v3-kpi-label">待发复盘连载</div><div class="v3-kpi-val" id="v3-tr-pending">0</div></div>
+  </div>
+  <div class="v3-content-layout">
+    <div class="v3-card">
+      <div class="v3-card-head">
+        <h2 class="v3-card-title">📊 观点自动兑现追踪账本</h2>
+        <button type="button" class="v3-btn sm primary" onclick="refreshV3TrackerSummary(true)">🔄 刷新实盘兑现状态</button>
+      </div>
+      <div id="v3-tracker-list" class="v3-track-list">
+        <div class="v3-muted" style="padding:20px;text-align:center;">正在加载观点追踪账本...</div>
+      </div>
+    </div>
+
+    <div class="v3-card">
+      <div class="v3-card-head">
+        <h2 class="v3-card-title">✍️ 栏目化创作与爆款工作台</h2>
+        <button type="button" class="v3-btn sm" onclick="generateBlog()">打开经典全屏配图工作室</button>
+      </div>
+      <div class="v3-form-grid" style="margin-bottom:10px;">
+        <div class="v3-field">
+          <label>运营栏目</label>
+          <select id="v3-content-column">
+            <option value="setup_deep_dive">机会深度拆解（结构+SL/TP）</option>
+            <option value="morning_brief">早晚盘宏观风向标</option>
+            <option value="alert_flash">盘口异动快评</option>
+            <option value="review_followup">战绩兑现复盘连载</option>
+          </select>
+        </div>
+        <div class="v3-field">
+          <label>核心分析标的</label>
+          <select id="v3-content-symbol"><option value="BTCUSDT">BTCUSDT</option></select>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
+        <button type="button" class="v3-btn primary" onclick="generateV3ContentDraft()">✨ AI 栏目化生成（含 3 组标题）</button>
+        <button type="button" class="v3-btn success" onclick="publishV3Draft()">🚀 直发币安广场并锚定追踪</button>
+        <span id="v3-content-status" class="v3-muted"></span>
+      </div>
+      <div class="v3-field" style="margin-bottom:8px;">
+        <label>标题（点击下方 A/B 备选可一键替换）</label>
+        <input id="v3-draft-title" placeholder="输入或 AI 生成爆款标题">
+        <div id="v3-title-candidates" class="v3-title-candidates"></div>
+      </div>
+      <div class="v3-field" style="margin-bottom:8px;">
+        <label>正文内容（自动携带实时价格与攻防位）</label>
+        <textarea id="v3-draft-body" rows="8" placeholder="正文内容..."></textarea>
+      </div>
+      <div class="v3-form-grid">
+        <div class="v3-field"><label>评论区互动钩子</label><input id="v3-draft-hook" placeholder="评论区引导讨论的问题"></div>
+        <div class="v3-field"><label>标签 (≤5个)</label><input id="v3-draft-tags" value="#币安广场 #量化交易 #行情分析"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
 
 <!-- Obsidian Knowledge Hub Modal -->
 <div id="obsidian-modal-overlay" class="obsidian-modal-overlay" style="display:none">
@@ -874,7 +1037,17 @@
       <div class="qo-field-group">
         <div class="qo-label-row">
           <span class="qo-label">投入保证金 Margin</span>
-          <span class="qo-sub-hint">账户可用: <span id="qo-user-balance">--</span> USDT</span>
+          <div style="display:inline-flex;gap:4px;align-items:center;">
+            <button type="button" id="qo-mode-margin" class="qo-pill active" style="padding:2px 8px;font-size:10px;" onclick="setQuickOrderSizingMode('margin')">按保证金</button>
+            <button type="button" id="qo-mode-risk" class="qo-pill" style="padding:2px 8px;font-size:10px;" onclick="setQuickOrderSizingMode('risk')">按R风险定仓</button>
+          </div>
+        </div>
+        <div class="qo-pills" id="qo-risk-pills-row" style="display:none;margin-bottom:4px;">
+          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(0.5)">0.5% R</button>
+          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(1.0)">1.0% R</button>
+          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(1.5)">1.5% R</button>
+          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(2.0)">2.0% R</button>
+          <span class="qo-sub-hint" style="margin-left:auto;">可用: <span id="qo-user-balance">--</span> U</span>
         </div>
         <div class="qo-pills">
           <button type="button" class="qo-pill qo-margin-pill" data-margin="10" onclick="setQuickOrderMargin(10)">10U</button>
@@ -1033,5 +1206,6 @@
   <script defer src="/static/js/04-blog-and-settings.js"></script>
   <script defer src="/static/js/05-obsidian-and-runtime.js"></script>
   <script defer src="/static/js/06-command-palette.js"></script>
+  <script defer src="/static/js/07-v3-workspace.js"></script>
 </body>
 </html>

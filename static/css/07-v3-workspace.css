@@ -1,0 +1,461 @@
+/* ==========================================================================
+   Aether Quant Studio · 07-v3-workspace.css
+   v3.0 极简 4 大聚焦工作区 + R 风险仓位仪表盘 + 内容运营工作室
+   遵循 myui 8px 栅格、60-30-10 色彩克制、tabular-nums、微边框与减动效规范
+   ========================================================================== */
+
+/* 1. 顶栏 4 大工作区切换胶囊 */
+.v3-workspace-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+}
+
+body.theme-light .v3-workspace-nav {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+}
+
+.v3-ws-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.18s ease;
+}
+
+.v3-ws-tab:hover {
+  color: var(--text-0);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+body.theme-light .v3-ws-tab:hover {
+  background: rgba(255, 255, 255, 0.7);
+}
+
+.v3-ws-tab.active {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.38);
+  color: #38bdf8;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
+}
+
+body.theme-light .v3-ws-tab.active {
+  background: #ffffff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+.v3-ws-tab:focus-visible,
+.v3-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.6);
+}
+
+/* 2. 看盘工作区默认视觉降噪（保留旧 DOM 锚点不破坏测试，释放 K 线净高） */
+.v3-compact-terminal .system-overview,
+.v3-compact-terminal .status-banner,
+.v3-compact-terminal .toolbar-palette,
+.v3-compact-terminal .chart-layout-controls,
+.v3-compact-terminal .header-palette,
+.v3-compact-terminal #evo-quick-btn {
+  display: none !important;
+}
+
+/* 3. 独立工作区容器（Radar / Risk / Content） */
+.v3-workspace-shell {
+  display: none;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 24px 32px;
+  max-width: 1480px;
+  width: 100%;
+  margin: 0 auto;
+  overflow-y: auto;
+  min-height: calc(100vh - 54px);
+  box-sizing: border-box;
+  font-variant-numeric: tabular-nums;
+}
+
+.v3-workspace-shell.active {
+  display: flex;
+}
+
+.v3-card {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px 20px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+}
+
+body.theme-light .v3-card {
+  background: #ffffff;
+  border-color: rgba(226, 232, 240, 0.9);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+}
+
+.v3-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.v3-card-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-0);
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.v3-muted {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.v3-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
+  min-height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-0);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.v3-btn:hover {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.v3-btn:active {
+  transform: scale(0.98);
+}
+
+.v3-btn.primary {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
+.v3-btn.primary:hover {
+  background: #1d4ed8;
+}
+
+.v3-btn.success {
+  background: #059669;
+  border-color: #10b981;
+  color: #ffffff;
+}
+
+.v3-btn.sm {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+.v3-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.v3-pill.bull { background: rgba(16, 185, 129, 0.12); color: #10b981; border-color: rgba(16, 185, 129, 0.25); }
+.v3-pill.bear { background: rgba(239, 68, 68, 0.12); color: #ef4444; border-color: rgba(239, 68, 68, 0.25); }
+.v3-pill.warn { background: rgba(245, 158, 11, 0.12); color: #f59e0b; border-color: rgba(245, 158, 11, 0.25); }
+.v3-pill.info { background: rgba(56, 189, 248, 0.12); color: #38bdf8; border-color: rgba(56, 189, 248, 0.25); }
+.v3-pill.muted { background: rgba(148, 163, 184, 0.12); color: var(--text-2); border-color: var(--border); }
+
+/* 4. 选币雷达（Regime 横幅 + 5 维得分条） */
+.v3-regime-banner {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 20px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.08), rgba(99, 102, 241, 0.06));
+  border: 1px solid rgba(56, 189, 248, 0.26);
+}
+
+.v3-radar-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.v3-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.v3-filter-chip {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.v3-filter-chip.active {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #38bdf8;
+}
+
+.v3-radar-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 16px;
+}
+
+.v3-radar-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  transition: border-color 0.18s ease, transform 0.18s ease;
+}
+
+.v3-radar-card:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.v3-dim-bars {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+
+.v3-dim-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--text-2);
+}
+
+.v3-dim-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  overflow: hidden;
+}
+
+.v3-dim-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #38bdf8;
+}
+
+.v3-levels-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.06);
+  font-size: 11px;
+}
+
+/* 5. 仓位风控工作区（3 档预设 + 组合热力 + R 计算器） */
+.v3-preset-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.v3-preset-card {
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  cursor: pointer;
+  transition: all 0.18s ease;
+  text-align: left;
+}
+
+.v3-preset-card:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.v3-preset-card.active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+}
+
+.v3-risk-grid {
+  display: grid;
+  grid-template-columns: 1.1fr 0.9fr;
+  gap: 16px;
+}
+
+.v3-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.v3-kpi-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.04);
+}
+
+.v3-kpi-label {
+  font-size: 11px;
+  color: var(--text-2);
+  margin-bottom: 4px;
+}
+
+.v3-kpi-val {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text-0);
+}
+
+.v3-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.v3-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.v3-field label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.v3-field input,
+.v3-field select,
+.v3-field textarea {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-0);
+  font: inherit;
+  font-size: 12px;
+}
+
+/* 6. 内容运营工作区（战绩看板 + 栏目创作台） */
+.v3-content-layout {
+  display: grid;
+  grid-template-columns: 0.95fr 1.25fr;
+  gap: 16px;
+  align-items: start;
+}
+
+.v3-track-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 540px;
+  overflow-y: auto;
+}
+
+.v3-track-item {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v3-title-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.v3-title-cand-btn {
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--border);
+  background: rgba(148, 163, 184, 0.05);
+  color: var(--text-1);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.v3-title-cand-btn:hover {
+  border-color: #38bdf8;
+  color: var(--text-0);
+}
+
+@media (max-width: 1080px) {
+  .v3-risk-grid,
+  .v3-content-layout,
+  .v3-preset-cards {
+    grid-template-columns: 1fr;
+  }
+  .v3-kpi-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v3-ws-tab,
+  .v3-btn,
+  .v3-radar-card,
+  .v3-preset-card {
+    transition: none !important;
+    transform: none !important;
+  }
+}

@@ -13,6 +13,7 @@ from PIL import Image
 
 import binance_square_publisher
 import square_history_manager
+from content_ops import SignalOutcomeTracker, generate_followup_article
 from blog_ai_writer import generate_ai_blog
 from blog_auto_publish import (
     _enrich_with_realtime_price,
@@ -65,17 +66,25 @@ async def publish_square_blog(data: dict):
             pass
 
         try:
+            thesis = data.get("thesis") if isinstance(data.get("thesis"), dict) else {}
             square_history_manager.record_published_post({
                 "id": result.get("id"),
                 "symbol": data.get("symbol", "") or result.get("symbol", ""),
                 "sentiment": data.get("sentiment", "") or result.get("sentiment", "BULLISH"),
                 "post_type": data.get("post_type", "spot_analysis"),
+                "column_type": data.get("column_type") or thesis.get("column_type") or "setup_deep_dive",
                 "title": data.get("title", ""),
                 "summary": data.get("body", "")[:140],
                 "link": result.get("link"),
                 "cover_type": "canvas",
                 "images_count": len(data.get("images", [])) + (1 if data.get("cover_data_url") else 0),
                 "publish_mode": "post" if not data.get("title") else "article",
+                "direction": data.get("direction") or thesis.get("direction"),
+                "entry_price": data.get("entry_price") or thesis.get("entry_price"),
+                "sl": data.get("sl") or thesis.get("sl"),
+                "tp1": data.get("tp1") or thesis.get("tp1"),
+                "tp2": data.get("tp2") or thesis.get("tp2"),
+                "parent_post_id": data.get("parent_post_id") or thesis.get("parent_post_id"),
             })
         except Exception:
             pass
@@ -148,6 +157,8 @@ async def api_generate_blog(data: dict):
         custom_instruction=data.get("custom_instruction", ""),
         generate_image=bool(data.get("generate_image", False)),
         include_red_packet=bool(data.get("include_red_packet", False)),
+        column_type=str(data.get("column_type", "setup_deep_dive") or "setup_deep_dive"),
+        parent_post=data.get("parent_post"),
     )
 
     if result.get("ok") and result.get("data"):
@@ -319,3 +330,32 @@ async def generate_square_daily_review(data: dict | None = None):
         return await square_auto_publisher.generate_daily_review(publish_now=bool(data.get("publish_now", False)))
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@router.post("/api/square/tracker/refresh")
+async def refresh_square_tracker():
+    """刷新追踪中观点的实盘兑现状态并更新战绩账本。"""
+    try:
+        summary = await SignalOutcomeTracker.refresh_all_active_posts()
+        return {"ok": True, **summary}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@router.get("/api/square/tracker/summary")
+async def get_square_tracker_summary():
+    """获取可公开验证的观点兑现战绩统计与待发复盘连载列表。"""
+    try:
+        return {"ok": True, **SignalOutcomeTracker.get_track_record_summary()}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@router.post("/api/square/followup/generate")
+async def generate_square_followup(data: dict):
+    """按历史帖子 ID 生成高信任度战绩复盘连载草稿。"""
+    post_id = str((data or {}).get("post_id") or "").strip()
+    post = square_history_manager.get_post_by_id(post_id)
+    if not post:
+        return JSONResponse({"ok": False, "error": f"未找到作品记录: {post_id}"}, status_code=404)
+    return await generate_followup_article(post, use_ai=bool((data or {}).get("use_ai", True)))

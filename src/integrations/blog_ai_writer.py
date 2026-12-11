@@ -67,6 +67,19 @@ def _extract_json_payload(text: str) -> Dict[str, Any]:
             except Exception:
                 result["tags"] = val.strip('"')
 
+    hook_m = re.search(r'"engagement_hook"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)', text, flags=re.DOTALL)
+    if hook_m:
+        result["engagement_hook"] = hook_m.group(1).replace("\\n", "\n").replace('\\"', '"')
+
+    cands_m = re.search(r'"title_candidates"\s*:\s*(\[[^\]]*\])', text, flags=re.DOTALL)
+    if cands_m:
+        try:
+            cands = json.loads(cands_m.group(1))
+            if isinstance(cands, list):
+                result["title_candidates"] = [str(x).strip() for x in cands if str(x).strip()]
+        except Exception:
+            pass
+
     if result.get("title") or result.get("body"):
         return result
 
@@ -227,13 +240,32 @@ async def _call_single_provider(
                     if not parsed and choices[0].get("message", {}).get("reasoning_content"):
                         parsed = _extract_json_payload(choices[0]["message"]["reasoning_content"])
 
+                    def _ensure_title_cands(base_title: str, raw_cands: Any) -> list[str]:
+                        cands = [str(x).strip() for x in (raw_cands or []) if str(x).strip()] if isinstance(raw_cands, list) else []
+                        if base_title and base_title not in cands:
+                            cands.insert(0, base_title)
+                        fallbacks = [
+                            f"{base_title}｜附防守位与盈亏比拆解",
+                            "关键支撑阻力交锋：分享我的盯盘计划与防守线",
+                            "盘口情绪分化下，这几个关键位值得重点盯防",
+                        ]
+                        for fb in fallbacks:
+                            if len(cands) >= 3:
+                                break
+                            if fb not in cands:
+                                cands.append(fb)
+                        return cands[:3]
+
                     if not parsed:
+                        fb_title = f"量化盘面观察与交易策略分析 ({name})"
                         return {
                             "ok": True,
                             "raw_content": content,
                             "data": {
-                                "title": f"量化盘面观察与交易策略分析 ({name})",
+                                "title": fb_title,
+                                "title_candidates": _ensure_title_cands(fb_title, None),
                                 "hook": "今天盘面有些意思，多空信号都在这几个关键位上撑着，来看看我怎么理解的。",
+                                "engagement_hook": "兄弟们对这个位置的多空分歧怎么看？评论区聊聊你的止损防守点。",
                                 "body": _clean_markdown_headers(content),
                                 "tags": "#币安广场 #量化交易 #合约实战 #风险控制",
                                 "prompt": f"Minimalist crypto quant terminal cover for {model}, dark theme 16:9",
@@ -245,11 +277,15 @@ async def _call_single_provider(
 
                     raw_tags = parsed.get("tags", "")
                     raw_body = parsed.get("body") or content
+                    main_title = parsed.get("title") or "量化行情研判与实战策略简报"
+                    eng_hook = parsed.get("engagement_hook") or "兄弟们觉得这个位置能守住吗？欢迎在评论区聊聊你的计划。"
                     return {
                         "ok": True,
                         "data": {
-                            "title": parsed.get("title") or "量化行情研判与实战策略简报",
+                            "title": main_title,
+                            "title_candidates": _ensure_title_cands(main_title, parsed.get("title_candidates")),
                             "hook": parsed.get("hook") or "今天有几个位置值得重点盯一下，说说我的判断。",
+                            "engagement_hook": eng_hook,
                             "body": _clean_markdown_headers(raw_body),
                             "tags": _limit_tags(raw_tags),
                             "sentiment": str(parsed.get("sentiment") or ("BEARISH" if ("看跌" in raw_body or "做空" in raw_body) else "BULLISH")).upper(),
@@ -285,6 +321,8 @@ async def generate_ai_blog(
     generate_image: bool = False,
     include_red_packet: bool = False,
     cfg: Optional[Dict[str, Any]] = None,
+    column_type: str = "setup_deep_dive",
+    parent_post: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Generate a high-converting, deeply researched market analysis note using configured AI."""
     cfg = cfg or load_config()
@@ -524,6 +562,23 @@ async def generate_ai_blog(
         else "5. 评论区自然探讨：文末用一两句真实亲切的口吻邀请读者在评论区探讨交流行情（例如：`兄弟们看好这一波突破吗？在评论区聊聊`）。绝对严禁主动输出任何红包、答题红包或抽奖内容！\n\n"
     )
 
+    column_guides = {
+        "morning_brief": "【运营栏目：早晚盘宏观风向标】先定调大盘 BTC/ETH 趋势与震荡节奏，再点出今日重点盯防的高低位分水岭与仓位节奏建议。",
+        "setup_deep_dive": "【运营栏目：机会深度拆解】围绕核心标的给出入场触发逻辑、具体 SL 止损防守位与 TP1/TP2 分批目标和盈亏比。",
+        "alert_flash": "【运营栏目：盘口异动快评】短平快点评刚发生的放量/费率/插针异动，指出散户情绪陷阱与反手或防守要点。",
+        "review_followup": "【运营栏目：战绩兑现复盘连载】诚实核对此前公开观点的实际走势（命中止盈或严格止损），总结纪律与下一步跟踪思路，绝不马后炮。",
+    }
+    column_guide = column_guides.get(column_type, column_guides["setup_deep_dive"])
+    parent_ctx_text = ""
+    if parent_post and isinstance(parent_post, dict):
+        parent_ctx_text = (
+            f"\n【原帖兑现追踪上下文（连载复盘必须严格引用真实数字）】:\n"
+            f"- 原帖发布日: {parent_post.get('published_date', '--')} | 原标题: {parent_post.get('parent_title', '--')}\n"
+            f"- 标的: {parent_post.get('symbol', '--')} | 方向: {parent_post.get('direction_cn', '--')} | 当时基准价: {parent_post.get('entry_price', '--')}\n"
+            f"- 当时止损 SL: {parent_post.get('sl', '--')} | 目标 TP1: {parent_post.get('tp1', '--')} | 现价: {parent_post.get('current_price', '--')}\n"
+            f"- 实盘结果: {parent_post.get('status_desc', '--')} | 兑现 R: {parent_post.get('realized_r', '--')}R ({parent_post.get('realized_pct', '--')}%)\n"
+        )
+
     system_prompt = (
         f"{persona_prompt}\n\n"
         "🚨【第一核心铁律：价格 100% 真实，严禁凭 AI 预训练记忆编造价格】\n"
@@ -562,7 +617,7 @@ async def generate_ai_blog(
         f"{interaction_rule}"
         "【输出格式强制要求】\n"
         "必须返回严格的合法 JSON 字符串，不得包含 Markdown 代码块包裹，字段必须包含：\n"
-        '{"title": "吸睛爆款标题", "hook": "前置抓人开场白", "body": "完整的Markdown正文", "tags": "高流量标签字符串", "sentiment": "BULLISH或BEARISH", "prompt": "16:9英文封面设计提示词"}\n'
+        '{"title": "吸睛爆款标题", "title_candidates": ["备选标题1", "备选标题2", "备选标题3"], "hook": "前置抓人开场白", "engagement_hook": "文末评论区互动提问钩子", "body": "完整的Markdown正文", "tags": "高流量标签字符串", "sentiment": "BULLISH或BEARISH", "prompt": "16:9英文封面设计提示词"}\n'
         "字段细节规范：\n"
         "1. title: 严禁使用「🚨 xxx结构企稳共振！多空博弈白热化」这种烂大街AI模板！必须是吸引人、有人情味、风格各异的交易员口吻，包含1个核心标的（如 $BTC 或 $SOL），例如：\n"
         "   - 疑问破局型：`$SOL 刚才这根插针很不寻常，主力到底是在洗盘还是诱多？`\n"
@@ -579,8 +634,9 @@ async def generate_ai_blog(
 
     user_prompt = (
         f"【发布目标平台】：{platform_guide}\n"
+        f"{column_guide}\n"
         f"【风格篇幅要求】：{tone_prompt} | {length_prompt}\n"
-        f"{format_guide}\n\n"
+        f"{format_guide}{parent_ctx_text}\n\n"
         f"【系统实时量化扫描候选标的（重点聚焦第1个核心标的深入剖析，价格绝对真实严禁编造）】：\n{scan_summary}\n\n"
         f"【交易员当前实盘持仓参考（仅作辅助背景，严禁大段晒单喧宾夺主）】：\n{positions_summary}\n\n"
         f"【今日实战交割战报参考】：\n{today_pnl_summary}\n\n"

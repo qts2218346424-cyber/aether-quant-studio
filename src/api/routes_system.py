@@ -250,7 +250,7 @@ async def test_binance_api_endpoint(data: dict):
             await client._session.close()
 
 
-CURRENT_APP_VERSION = "v2.3.0"
+CURRENT_APP_VERSION = "v3.0.0"
 GITHUB_REPO = "qts2218346424-cyber/aether-quant-studio"
 
 
@@ -273,7 +273,7 @@ async def check_update_endpoint():
         timeout = aiohttp.ClientTimeout(total=8)
         headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": "AetherQuantStudio/2.3",
+            "User-Agent": "AetherQuantStudio/3.0",
         }
         kw = {"proxy": proxy} if proxy else {}
         async with aiohttp.ClientSession(timeout=timeout) as session:

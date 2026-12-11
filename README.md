@@ -203,12 +203,14 @@ aether-quant-studio/
 │   ├── paths.py                        # 统一项目路径解析与模块搜索路径引导
 │   ├── core/                           # [第 1 层 · 交易与风控内核]
 │   │   ├── trader.py                   #   五级沙盒状态机、长短线双轨持仓管理与实盘对账主控
+│   │   ├── position_sizer.py           #   v3.0 统一以损定仓 (R-Multiple) 引擎、3档风控预设与组合热力测算
 │   │   ├── binance_client.py           #   币安 USDT 永续合约异步 REST / WebSocket 客户端与精度规则校验
-│   │   ├── risk_manager.py             #   执行层硬风控门禁、日损熔断、连亏冷却与行情新鲜度熔断器
-│   │   ├── config.py                   #   Schema-v2 配置归一化、凭证防掩码覆盖与同目录原子写盘
+│   │   ├── risk_manager.py             #   执行层硬风控门禁、组合热力/同向约束、日损熔断与行情新鲜度熔断器
+│   │   ├── config.py                   #   Schema-v2 配置归一化、风控预设同步与同目录原子写盘
 │   │   └── trade_journal.py            #   本地持久化成交账本、多源合并对账与 CSV/MD 战报生成
 │   ├── strategies/                     # [第 2 层 · 信号、回测与自进化]
 │   │   ├── strategy.py                 #   多因子加权技术评分（EMA/RSI背离/MACD/BOLL/ATR/VWAP/OBV）
+│   │   ├── market_selector.py          #   v3.0 大盘 Regime 定调、标的池分层、相对强度 RS 与 5 维选币雷达
 │   │   ├── candidate_strategies.py     #   12 套机构级候选策略注册表与参数空间定义
 │   │   ├── backtest.py                 #   历史 K 线仿真撮合、分批止盈与保本移损模拟器
 │   │   ├── strategy_auto_improver.py   #   70/30 样本内外防过拟合自动寻优与 Obsidian 报告同步
@@ -223,10 +225,11 @@ aether-quant-studio/
 │   ├── integrations/                   # [第 4 层 · 外部知识与内容生态]
 │   │   ├── obsidian_bridge.py          #   Obsidian 双链知识库编译器、策略匹配与五维习惯雷达
 │   │   ├── obsidian_strategies.py      #   高胜率策略笔记模板、Dataview 仪表盘与 Kanban 看板库
-│   │   ├── blog_auto_publish.py        #   广场自动巡检、真人风格研报生成与 16:9 封面渲染引擎
-│   │   ├── blog_ai_writer.py           #   多流派 AI 研报主笔与结构化排版器
+│   │   ├── blog_auto_publish.py        #   广场自动巡检、结构化攻防图渲染与防幻觉校验引擎
+│   │   ├── blog_ai_writer.py           #   栏目化 AI 研报主笔（3 组 A/B 标题 + 评论区互动钩子）
+│   │   ├── content_ops.py              #   v3.0 观点实盘兑现追踪器 (SignalOutcomeTracker) 与战绩复盘连载引擎
 │   │   ├── binance_square_publisher.py #   币安广场 OpenAPI / 脚本安全发布桥接（环境变量隔离传参）
-│   │   └── square_history_manager.py   #   自媒体作品流水归档与标的冷却轮动管理
+│   │   └── square_history_manager.py   #   自媒体作品流水、观点点位锚定与连载关联归档
 │   ├── api/                            # [第 5 层 · 模块化 FastAPI 路由层]
 │   │   ├── context.py                  #   运行时单例容器
 │   │   ├── routes_market.py            #   行情、K线、指标、聪明钱、榜单与系统目录接口
@@ -243,9 +246,9 @@ aether-quant-studio/
 │       └── server_supervisor.py        #   本地 8800 端口服务异常自愈守护进程
 │
 ├── static/                             # 🎨 零构建模块化现代 Web 前端
-│   ├── index.html                      # 纯净语义化终端主骨架（防白闪主题同步 + 无障碍属性）
-│   ├── css/                            # 01-base-and-tokens ~ 06-aether-ui-polish 六大样式模块
-│   ├── js/                             # 01-core-i18n-theme ~ 06-command-palette 六大脚本模块
+│   ├── index.html                      # 纯净语义化终端主骨架（v3.0 极简 4 大聚焦工作区切换）
+│   ├── css/                            # 01-base-and-tokens ~ 07-v3-workspace 七大样式模块
+│   ├── js/                             # 01-core-i18n-theme ~ 07-v3-workspace 七大脚本模块
 │   └── icons/                          # 站点 Favicon 与托盘状态图标
 │
 ├── scripts/                            # 🛠️ 离线交易分析、每日复盘生成、批量回测与桌面启动器脚本
@@ -320,12 +323,14 @@ python app.py
 | | `GET /api/smart_money/{symbol}` | 获取大户持仓比、账户比、OI 变化与资金费率聪明钱综合评分 |
 | | `GET /api/market_rankings` | 查询全市场 USDT 永续合约 24h 涨幅榜、跌幅榜与成交额榜 |
 | | `GET /api/recommend` | 全市场多因子动态扫描推荐机会与匹配净值的仓位建议 |
+| | `GET /api/selector/regime` & `radar` | v3.0 BTC/ETH 大盘 Regime 定调与 5 维选币雷达接口 |
 | **交易与战报 (`routes_trading.py`)** | `POST /api/mode/switch` | 切换五级运行沙盒模式（`READONLY / SHADOW / PAPER / MICRO_LIVE / LIVE`） |
 | | `POST /api/chart_limit_order` | 提交图上点选确认的 GTC 限价开仓单（前置硬风控校验） |
 | | `GET /api/rank_preview` & `POST /api/rank_one_click` | 闪电开仓保证金/强平价预演与一键带止盈止损开仓 |
 | | `GET /api/trades` & `GET /api/daily_report` | 多时间窗成交明细聚合查询与 AI 每日战报生成 |
 | | `GET /api/export_trades` / `_html` / `_md` | 导出 CSV 账单、带 K 线买卖点的交互式 HTML 图表与 Markdown 复盘总结 |
 | **风控与对账 (`routes_risk.py`)** | `POST /api/risk/emergency_kill` | **一键紧急急停**（支持仅撤单锁定或撤单+全仓市价清平） |
+| | `GET /api/risk/portfolio_heat` & `POST /api/risk/calc_plan` & `apply_preset` | v3.0 组合止损热力仪表盘、以损定仓 R 计算器与 3 档预设热切换 |
 | | `GET /api/risk/reconciliation` & `POST /api/risk/reconcile_now` | 查看或立即触发本地状态与币安实盘仓位双向对账 |
 | | `GET /api/execution_events` & `POST /api/execution_diagnostics/test` | 执行诊断事件流查询与交易所 API 延迟/最小下单量自检 |
 | | `GET /api/decisions/snapshots` | 查询开仓放行与拦截现场黑匣子快照记录 |
@@ -338,7 +343,8 @@ python app.py
 | **知识大脑 (`routes_obsidian.py`)** | `POST /api/obsidian/init_templates` & `compile` | 初始化 Obsidian 知识库模板并运行 Karpathy 自维护 MOC 编译 |
 | | `GET /api/obsidian/habits` & `match/{symbol}` | 获取五维交易习惯行为金融学雷达与当前标的策略达成度清单 |
 | | `POST /api/obsidian/capture_note` | 将前端 K 线画线截图与批注一键追加至当日复盘笔记 |
-| **内容工作室 (`routes_square.py`)** | `POST /api/blog/ai_generate` & `square/publish` | 结合实时行情防幻觉门禁生成研报、合成 16:9 封面并同步归档发布 |
+| **内容工作室 (`routes_square.py`)** | `POST /api/blog/ai_generate` & `square/publish` | 结合实时行情防幻觉门禁生成栏目化研报（3组标题+互动钩子）并锚定观点追踪 |
+| | `GET /api/square/tracker/summary` & `POST .../refresh` & `followup/generate` | v3.0 观点实盘兑现追踪账本与一键战绩复盘连载生成 |
 | **系统配置 (`routes_system.py`)** | `GET /api/config` & `POST /api/config` | 密钥自动脱敏读取与运行时模块热重载保存 |
 
 </details>

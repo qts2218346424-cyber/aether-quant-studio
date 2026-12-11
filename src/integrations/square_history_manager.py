@@ -69,33 +69,119 @@ def _write_history(posts: list[dict[str, Any]]) -> None:
                 pass
 
 
+def _safe_float_opt(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(val)
+        return f if f > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def record_published_post(post_info: dict[str, Any]) -> dict[str, Any]:
-    """记录一篇新发布的广场作品到自媒体作品库。"""
+    """记录一篇新发布的广场作品到自媒体作品库（支持观点点位锚定与连载追踪）。"""
     now = datetime.now()
+    entry_price = _safe_float_opt(post_info.get("entry_price"))
+    sl = _safe_float_opt(post_info.get("sl"))
+    tp1 = _safe_float_opt(post_info.get("tp1"))
+    tp2 = _safe_float_opt(post_info.get("tp2"))
+    sentiment = str(post_info.get("sentiment") or "BULLISH").upper()
+    direction = str(post_info.get("direction") or ("SHORT" if sentiment == "BEARISH" else "LONG")).upper()
+    if direction not in ("LONG", "SHORT"):
+        direction = "LONG"
+
+    has_thesis = entry_price is not None and (sl is not None or tp1 is not None)
+    default_status = "ACTIVE" if has_thesis else "UNTRACKED"
+    tracking_status = str(post_info.get("tracking_status") or default_status).upper()
+
     item = {
         "id": str(post_info.get("id") or ""),
         "published_at": post_info.get("published_at") or now.isoformat(timespec="seconds"),
         "date": post_info.get("date") or now.strftime("%Y-%m-%d"),
         "symbol": str(post_info.get("symbol") or "BTCUSDT").upper(),
-        "sentiment": str(post_info.get("sentiment") or "BULLISH").upper(),
+        "sentiment": sentiment,
         "post_type": str(post_info.get("post_type") or "spot_analysis"),
+        "column_type": str(post_info.get("column_type") or "setup_deep_dive"),
         "title": str(post_info.get("title") or ""),
         "summary": str(post_info.get("summary") or "")[:150],
         "link": str(post_info.get("link") or ""),
         "cover_type": str(post_info.get("cover_type") or "canvas"),
         "images_count": int(post_info.get("images_count", 0)),
         "publish_mode": str(post_info.get("publish_mode") or "post"),
+        # v3.0 观点兑现追踪元数据
+        "direction": direction,
+        "entry_price": entry_price,
+        "sl": sl,
+        "tp1": tp1,
+        "tp2": tp2,
+        "tracking_status": tracking_status,
+        "current_price": _safe_float_opt(post_info.get("current_price")) or entry_price,
+        "max_favorable_pct": float(post_info.get("max_favorable_pct") or 0.0),
+        "max_adverse_pct": float(post_info.get("max_adverse_pct") or 0.0),
+        "realized_pct": post_info.get("realized_pct"),
+        "realized_r": post_info.get("realized_r"),
+        "resolved_at": post_info.get("resolved_at"),
+        "followup_post_id": post_info.get("followup_post_id"),
+        "parent_post_id": post_info.get("parent_post_id"),
     }
     history = _read_history()
     # 避免相同 id 重复记录
     if item["id"]:
         history = [p for p in history if str(p.get("id")) != item["id"]]
     history.insert(0, item)
+    # 若为复盘连载贴，回填原帖的 followup_post_id
+    parent_id = item.get("parent_post_id")
+    if parent_id and item.get("id"):
+        for p in history:
+            if str(p.get("id")) == str(parent_id):
+                p["followup_post_id"] = item["id"]
+                break
     # 保留最近 500 篇作品记录
     if len(history) > 500:
         history = history[:500]
     _write_history(history)
     return item
+
+
+def get_post_by_id(post_id: str) -> dict[str, Any] | None:
+    """按作品 ID 查询历史帖子。"""
+    target = str(post_id or "").strip()
+    if not target:
+        return None
+    for p in _read_history():
+        if str(p.get("id")) == target:
+            return p
+    return None
+
+
+def update_post_record(post_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+    """更新指定作品记录并原子写盘。"""
+    target = str(post_id or "").strip()
+    if not target:
+        return None
+    history = _read_history()
+    updated_item = None
+    for idx, p in enumerate(history):
+        if str(p.get("id")) == target:
+            merged = dict(p)
+            merged.update(updates)
+            history[idx] = merged
+            updated_item = merged
+            break
+    if updated_item is not None:
+        _write_history(history)
+    return updated_item
+
+
+def get_trackable_posts(limit: int = 100) -> list[dict[str, Any]]:
+    """获取所有带有观点锚定 metadata 的作品。"""
+    history = _read_history()
+    tracked = [
+        p for p in history
+        if p.get("entry_price") and (p.get("sl") or p.get("tp1") or p.get("tracking_status") not in (None, "UNTRACKED"))
+    ]
+    return tracked[:limit]
 
 
 def get_published_posts(limit: int = 50) -> list[dict[str, Any]]:

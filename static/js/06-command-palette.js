@@ -33,6 +33,42 @@ function buildCommandCatalog(query) {
   // 2. Core terminal commands
   const coreCommands = [
     {
+      group: 'v3.0 聚焦工作区切换',
+      icon: '📡',
+      title: '切换至：选币雷达工作区',
+      sub: 'BTC 大盘 Regime 定调 + 5 维选币模型',
+      hint: 'Radar',
+      keywords: 'radar 选币 雷达 大盘 regime',
+      run: () => { if (typeof switchWorkspace === 'function') switchWorkspace('radar'); }
+    },
+    {
+      group: 'v3.0 聚焦工作区切换',
+      icon: '📈',
+      title: '切换至：看盘交易工作区',
+      sub: '极简多图层 K 线与执行诊断',
+      hint: 'Terminal',
+      keywords: 'terminal 看盘 k线 交易',
+      run: () => { if (typeof switchWorkspace === 'function') switchWorkspace('terminal'); }
+    },
+    {
+      group: 'v3.0 聚焦工作区切换',
+      icon: '🛡️',
+      title: '切换至：仓位与风控工作区',
+      sub: '3 档风控预设 + 组合热力 + 以损定仓计算器',
+      hint: 'Risk',
+      keywords: 'risk 仓位 风控 热力 r 计算器',
+      run: () => { if (typeof switchWorkspace === 'function') switchWorkspace('risk'); }
+    },
+    {
+      group: 'v3.0 聚焦工作区切换',
+      icon: '✍️',
+      title: '切换至：内容运营工作区',
+      sub: '观点自动兑现追踪 + 战绩连载 + 栏目化创作',
+      hint: 'Content',
+      keywords: 'content 运营 广场 战绩 连载 复盘',
+      run: () => { if (typeof switchWorkspace === 'function') switchWorkspace('content'); }
+    },
+    {
       group: '核心工作台与智能体',
       icon: '⚡',
       title: '打开策略自进化与历史回测工作台',

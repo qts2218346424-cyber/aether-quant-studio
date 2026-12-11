@@ -74,6 +74,15 @@ _DEFAULT_TYPESAFE = {
     "min_playbook_score": 1.5,
     "max_violation_prob": 0.45,
 }
+_DEFAULT_POSITION_SIZING = {
+    "risk_per_trade_pct": 1.25,
+    "max_portfolio_heat_pct": 4.0,
+    "max_leverage": 5,
+    "max_same_direction": 2,
+    "max_positions": 3,
+    "max_daily_loss_pct": 5.0,
+    "max_entry_margin_pct": 25.0,
+}
 _DEFAULT_CREATOR_PROMOTION = {
     "enabled": True,
     "referral_code": "",
@@ -184,10 +193,16 @@ def load_normalized_config() -> dict[str, Any]:
     ai_committee = _build_section(raw, "ai_committee", _DEFAULT_AI_COMMITTEE)
     typesafe = _build_section(raw, "typesafe", _DEFAULT_TYPESAFE)
     creator_promotion = _build_section(raw, "creator_promotion", _DEFAULT_CREATOR_PROMOTION)
+    position_sizing = _build_section(raw, "position_sizing", _DEFAULT_POSITION_SIZING)
+    risk_preset = str(raw.get("risk_preset") or "balanced").strip().lower()
+    if risk_preset not in ("conservative", "balanced", "active"):
+        risk_preset = "balanced"
 
     normalized.update(
         {
             "schema_version": CONFIG_SCHEMA_VERSION,
+            "risk_preset": risk_preset,
+            "position_sizing": position_sizing,
             "account": account,
             "market": market,
             "signals": signals,

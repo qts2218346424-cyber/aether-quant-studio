@@ -6,7 +6,8 @@ import time
 from datetime import datetime
 from fastapi import APIRouter
 
-from config import load_config
+from config import load_config, save_config
+from position_sizer import PositionSizer, RISK_PRESETS, compute_portfolio_heat, get_risk_preset
 from src.api.context import get_trader
 
 router = APIRouter(tags=["risk"])
@@ -222,4 +223,130 @@ async def get_decision_snapshots(limit: int = 50):
         "ok": True,
         "snapshots": t.decision_snapshots_log[-limit:],
         "count": len(t.decision_snapshots_log),
+    }
+
+
+@router.get("/api/risk/portfolio_heat")
+async def get_portfolio_heat():
+    """获取当前组合止损热力、多空净敞口、可用风险预算及逐仓保护健康度。"""
+    t = get_trader()
+    cfg = load_config()
+    sizer = getattr(t, "position_sizer", None) or PositionSizer(cfg)
+    settings = sizer.resolve_settings()
+    balance = 1000.0
+    account_live = False
+    open_positions: list[dict] = []
+    try:
+        acc = await t.client.get_account()
+        balance = float(acc.get("availableBalance") or acc.get("totalWalletBalance") or 1000.0)
+        raw_pos = await t.client.get_positions()
+        open_positions = [p for p in (raw_pos or []) if abs(float(p.get("positionAmt", 0) or 0)) > 0]
+        account_live = True
+    except Exception:
+        open_positions = list((getattr(t, "positions_cache", {}) or {}).values())
+
+    heat = compute_portfolio_heat(balance, open_positions, tp_state=getattr(t, "tp_state", {}))
+    max_heat_pct = float(settings["max_portfolio_heat_pct"])
+    max_heat_u = round(balance * max_heat_pct / 100.0, 2)
+    remaining_heat_u = round(max(0.0, max_heat_u - heat["total_heat_u"]), 2)
+    return {
+        "ok": True,
+        "account_live": account_live,
+        "preset": settings["name"],
+        "preset_label": settings["label"],
+        "presets": list(RISK_PRESETS.values()),
+        "settings": settings,
+        "max_heat_pct": max_heat_pct,
+        "max_heat_u": max_heat_u,
+        "remaining_heat_u": remaining_heat_u,
+        "heat_utilization_pct": round((heat["total_heat_u"] / max_heat_u * 100.0), 1) if max_heat_u > 0 else 0.0,
+        "risk_summary": t.risk.get_summary() if hasattr(t, "risk") else {},
+        **heat,
+        "ts": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+@router.post("/api/risk/calc_plan")
+async def calc_risk_position_plan(data: dict):
+    """以损定仓 (R-Multiple) 仓位测算器接口。"""
+    t = get_trader()
+    cfg = load_config()
+    sizer = getattr(t, "position_sizer", None) or PositionSizer(cfg)
+    balance = data.get("balance")
+    open_positions: list[dict] = []
+    if balance is None or float(balance or 0) <= 0:
+        try:
+            acc = await t.client.get_account()
+            balance = float(acc.get("availableBalance") or acc.get("totalWalletBalance") or 1000.0)
+            raw_pos = await t.client.get_positions()
+            open_positions = [p for p in (raw_pos or []) if abs(float(p.get("positionAmt", 0) or 0)) > 0]
+        except Exception:
+            balance = 1000.0
+
+    symbol = str(data.get("symbol") or "BTCUSDT").upper().strip()
+    max_exch_lev = 20
+    try:
+        _, max_exch_lev = await t.client.clamp_leverage(symbol, 20)
+    except Exception:
+        max_exch_lev = 20
+
+    plan = sizer.calculate_plan(
+        balance=float(balance),
+        entry_price=float(data.get("entry_price") or 0),
+        side=str(data.get("side") or "LONG"),
+        stop_price=float(data["stop_price"]) if data.get("stop_price") else None,
+        atr_pct=float(data["atr_pct"]) if data.get("atr_pct") else None,
+        risk_pct=float(data["risk_pct"]) if data.get("risk_pct") else None,
+        max_exchange_leverage=max_exch_lev,
+        preset_name=data.get("preset"),
+        open_positions=open_positions,
+        tp_state=getattr(t, "tp_state", {}),
+    )
+    plan["symbol"] = symbol
+    return {"ok": True, **plan}
+
+
+@router.post("/api/risk/apply_preset")
+async def apply_risk_preset(data: dict):
+    """一键切换三档风控预设（稳健防守 / 均衡波段 / 进取波段）并安全热重载。"""
+    t = get_trader()
+    requested = str((data or {}).get("preset") or "balanced").strip().lower()
+    if requested not in RISK_PRESETS:
+        return {"ok": False, "error": f"不支持的预设档位: {requested}"}
+
+    preset = get_risk_preset(requested)
+    cfg = load_config()
+    cfg["risk_preset"] = preset["name"]
+    cfg["position_sizing"] = {
+        "risk_per_trade_pct": preset["risk_per_trade_pct"],
+        "max_portfolio_heat_pct": preset["max_portfolio_heat_pct"],
+        "max_leverage": preset["max_leverage"],
+        "max_same_direction": preset["max_same_direction"],
+        "max_positions": preset["max_positions"],
+        "max_daily_loss_pct": preset["max_daily_loss_pct"],
+        "max_entry_margin_pct": preset["max_entry_margin_pct"],
+    }
+    risk_node = cfg.setdefault("risk", {})
+    risk_node["max_positions"] = preset["max_positions"]
+    risk_node["max_daily_loss_pct"] = preset["max_daily_loss_pct"]
+    risk_node["max_single_risk_pct"] = max(float(preset["risk_per_trade_pct"]), 1.5)
+    cfg["leverage"] = preset["max_leverage"]
+    pm_node = cfg.setdefault("strategy", {}).setdefault("position_management", {})
+    pm_node["swing_max_leverage"] = preset["max_leverage"]
+    pm_node["max_entry_margin_pct"] = preset["max_entry_margin_pct"]
+    save_config(cfg)
+
+    t.cfg = cfg
+    t.leverage = preset["max_leverage"]
+    if hasattr(t, "risk") and t.risk:
+        t.risk.apply_preset(preset["name"])
+    if hasattr(t, "position_sizer") and t.position_sizer:
+        t.position_sizer.update_config(cfg)
+
+    return {
+        "ok": True,
+        "preset": preset["name"],
+        "preset_label": preset["label"],
+        "settings": preset,
+        "message": f"已切换至「{preset['label']}」预设并即时生效",
     }
