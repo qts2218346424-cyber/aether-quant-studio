@@ -105,8 +105,9 @@ class AIAnalyst:
         supports: list,
         resistances: list,
         htf_trend: int = 0,
+        habit_profile: dict | None = None,
     ) -> dict:
-        """生成只读的回调入场计划，不把当前价直接当成追单价。"""
+        """生成只读的回调入场计划；当提供 habit_profile 时按用户波段止盈习惯校准目标价。"""
         empty = {
             "status": "WAIT",
             "side": None,
@@ -116,7 +117,9 @@ class AIAnalyst:
             "stop_loss": None,
             "tp1": None,
             "tp2": None,
+            "tp3": None,
             "rr": None,
+            "habit_calibrated": bool(habit_profile),
             "reason": "等待方向与关键价位确认",
         }
         if action not in ("偏多", "偏空") or confidence < 60 or price <= 0:
@@ -138,40 +141,65 @@ class AIAnalyst:
             return empty
 
         side = "LONG" if action == "偏多" else "SHORT"
+        use_habit = isinstance(habit_profile, dict) and bool(habit_profile)
+        hp_tp1_pct = float(habit_profile.get("tp1_pct", 6.5)) / 100.0 if use_habit else 0.0
+        hp_tp2_pct = float(habit_profile.get("tp2_pct", 14.5)) / 100.0 if use_habit else 0.0
+        hp_tp3_pct = float(habit_profile.get("tp3_pct", 26.0)) / 100.0 if use_habit else 0.0
+        hp_stop_pct = float(habit_profile.get("stop_tolerance_pct", 7.5)) / 100.0 if use_habit else 0.0
+
         if side == "LONG":
             anchor = supports[0] if supports else price - atr * 0.75
             entry_low = anchor - atr * 0.25
             entry_high = min(anchor + atr * 0.35, price - atr * 0.05)
             if entry_high <= entry_low:
                 return empty
-            stop_loss = anchor - atr * 0.9
             entry_price = (entry_low + entry_high) / 2
+            base_stop_dist = max(atr * 0.9, entry_price * (hp_stop_pct * 0.65) if use_habit else 0.0)
+            stop_loss = min(anchor - atr * 0.9, entry_price - base_stop_dist)
             risk = entry_price - stop_loss
-            tp1 = next((level for level in resistances if level > entry_high), None)
-            if tp1 is None:
-                tp1 = entry_price + max(risk * 1.8, atr * 1.5)
-            elif tp1 - entry_price < risk * 1.5:
-                tp1 = entry_price + risk * 1.5
-            next_resistance = next((level for level in resistances if level > tp1), None)
-            tp2 = next_resistance or max(tp1 + risk * 0.75, entry_price + risk * 2.4)
+            tp1_struct = next((level for level in resistances if level > entry_high), None)
+            if use_habit:
+                min_tp1 = entry_price * (1.0 + hp_tp1_pct)
+                tp1 = max(min_tp1, entry_price + risk * 1.5, tp1_struct or 0.0)
+                tp2 = max(entry_price * (1.0 + hp_tp2_pct), tp1 + max(risk * 1.0, entry_price * 0.05))
+                tp3 = max(entry_price * (1.0 + hp_tp3_pct), tp2 + max(risk * 1.2, entry_price * 0.08))
+            else:
+                tp1 = tp1_struct
+                if tp1 is None:
+                    tp1 = entry_price + max(risk * 1.8, atr * 1.5)
+                elif tp1 - entry_price < risk * 1.5:
+                    tp1 = entry_price + risk * 1.5
+                next_resistance = next((level for level in resistances if level > tp1), None)
+                tp2 = next_resistance or max(tp1 + risk * 0.75, entry_price + risk * 2.4)
+                tp3 = max(tp2 + risk * 1.0, entry_price + risk * 3.5)
         else:
             anchor = resistances[0] if resistances else price + atr * 0.75
             entry_low = max(anchor - atr * 0.35, price + atr * 0.05)
             entry_high = anchor + atr * 0.25
             if entry_high <= entry_low:
                 return empty
-            stop_loss = anchor + atr * 0.9
             entry_price = (entry_low + entry_high) / 2
+            base_stop_dist = max(atr * 0.9, entry_price * (hp_stop_pct * 0.65) if use_habit else 0.0)
+            stop_loss = max(anchor + atr * 0.9, entry_price + base_stop_dist)
             risk = stop_loss - entry_price
-            tp1 = next((level for level in supports if level < entry_low), None)
-            if tp1 is None:
-                tp1 = entry_price - max(risk * 1.8, atr * 1.5)
-            elif entry_price - tp1 < risk * 1.5:
-                tp1 = entry_price - risk * 1.5
-            next_support = next((level for level in supports if level < tp1), None)
-            tp2 = next_support or min(tp1 - risk * 0.75, entry_price - risk * 2.4)
+            tp1_struct = next((level for level in supports if level < entry_low), None)
+            if use_habit:
+                max_tp1 = entry_price * max(0.2, 1.0 - hp_tp1_pct)
+                tp1 = min(max_tp1, entry_price - risk * 1.5, tp1_struct if tp1_struct else max_tp1)
+                tp2 = min(entry_price * max(0.12, 1.0 - hp_tp2_pct), tp1 - max(risk * 1.0, entry_price * 0.05))
+                tp3 = min(entry_price * max(0.05, 1.0 - hp_tp3_pct), tp2 - max(risk * 1.2, entry_price * 0.08))
+            else:
+                tp1 = tp1_struct
+                if tp1 is None:
+                    tp1 = entry_price - max(risk * 1.8, atr * 1.5)
+                elif entry_price - tp1 < risk * 1.5:
+                    tp1 = entry_price - risk * 1.5
+                next_support = next((level for level in supports if level < tp1), None)
+                tp2 = next_support or min(tp1 - risk * 0.75, entry_price - risk * 2.4)
+                tp3 = min(tp2 - risk * 1.0, entry_price - risk * 3.5)
         if risk <= 0 or tp1 <= 0 or tp2 <= 0:
             return empty
+        tp3 = max(tp3, entry_price * 0.02) if side == "SHORT" else tp3
         rr = abs(tp1 - entry_price) / risk
         if rr < 1.5:
             return empty
@@ -187,12 +215,19 @@ class AIAnalyst:
             "stop_loss": round(stop_loss, 8),
             "tp1": round(tp1, 8),
             "tp2": round(tp2, 8),
+            "tp3": round(tp3, 8),
+            "tp1_pct": round(abs(tp1 - entry_price) / entry_price * 100.0, 1),
+            "tp2_pct": round(abs(tp2 - entry_price) / entry_price * 100.0, 1),
+            "tp3_pct": round(abs(tp3 - entry_price) / entry_price * 100.0, 1),
+            "sl_pct": round(abs(stop_loss - entry_price) / entry_price * 100.0, 1),
             "rr": round(rr, 2),
             "entry_ready": entry_low <= price <= entry_high,
+            "habit_calibrated": use_habit,
+            "habit_style": habit_profile.get("style") if use_habit else None,
             "reason": (
-                "回踩支撑后再做多"
-                if side == "LONG"
-                else "反弹阻力后再做空"
+                f"按个人波段习惯校准（TP1 {round(abs(tp1 - entry_price) / entry_price * 100.0, 1)}% / TP2 {round(abs(tp2 - entry_price) / entry_price * 100.0, 1)}%）"
+                if use_habit
+                else ("回踩支撑后再做多" if side == "LONG" else "反弹阻力后再做空")
             ),
         }
 
@@ -285,8 +320,9 @@ class AIAnalyst:
 
     def _position_advice(self, action: str, confidence: int, position: dict,
                          price: float, atr: float, supports: list, resistances: list,
-                         htf_trend: int = 0, management: dict = None) -> dict:
-        """Return a trend-aware holding plan instead of a short-term exit call."""
+                         htf_trend: int = 0, management: dict = None,
+                         habit_profile: dict = None) -> dict:
+        """Return a habit-aware swing holding plan with strictly forward take-profit levels."""
         cfg = {
             "reduce_confidence": 75,
             "full_exit_confidence": 80,
@@ -295,6 +331,12 @@ class AIAnalyst:
             "lock_profit_atr": 0.25,
         }
         cfg.update(management or {})
+        hp = habit_profile if isinstance(habit_profile, dict) else {}
+        tp1_pct = float(hp.get("tp1_pct", 6.5))
+        tp2_pct = float(hp.get("tp2_pct", 14.5))
+        tp3_pct = float(hp.get("tp3_pct", 26.0))
+        stop_tol_pct = float(hp.get("stop_tolerance_pct", 7.5))
+        giveback_ratio = float(hp.get("trailing_giveback_ratio", 0.32))
 
         side = position["side"]
         entry = float(position["entry_price"])
@@ -314,47 +356,71 @@ class AIAnalyst:
         trailing_stop = None
         scaled_tp = []
         references = []
-        if atr > 0 and entry > 0:
-            configured_hard_pct = max(0.5, float(cfg.get("hard_stop_pct", 4)))
-            margin_cap_pct = float(cfg.get("max_margin_loss_pct", 45)) / max(1.0, lev)
-            effective_hard_pct = min(configured_hard_pct, margin_cap_pct)
-            hard_dist = entry * effective_hard_pct / 100
-            min_dist = entry * max(0.1, float(cfg.get("min_stop_pct", 1.8))) / 100
-            atr_dist = atr * max(1.0, float(cfg.get("initial_stop_atr", 3)))
-            soft_dist = min(max(min_dist, atr_dist), hard_dist * 0.85)
-            initial_stop = entry - soft_dist if is_long else entry + soft_dist
-            hard_stop = entry - hard_dist if is_long else entry + hard_dist
-            # 浮亏仓位的原始止损可能已经落到现价另一侧，前端会显示成
-            # “已经穿过价格”的无效保护线。AI建议只读修正为现价外侧的
-            # 紧急保护参考线，执行引擎仍使用自己的退出逻辑。
+        if entry > 0 and price > 0:
+            eff_atr = atr if (atr and atr > 0) else price * 0.015
+            # 1. 结构防守线 / 移动保盈线（独立于 scaled_tp，绝不混入止盈线）
+            wide_stop_dist = max(entry * stop_tol_pct / 100.0, eff_atr * 2.5)
+            initial_stop = entry - wide_stop_dist if is_long else entry + wide_stop_dist
             if pnl_pct <= 0:
-                live_buffer = max(atr * 0.75, price * 0.005)
+                live_buffer = max(eff_atr * 1.5, price * (stop_tol_pct * 0.45 / 100.0))
                 if is_long:
                     initial_stop = min(initial_stop, price - live_buffer)
                 else:
                     initial_stop = max(initial_stop, price + live_buffer)
-            if pnl_pct > 0:
-                protected = entry + atr * float(cfg["lock_profit_atr"]) if is_long else entry - atr * float(cfg["lock_profit_atr"])
-                dynamic = price - atr * float(cfg["trailing_atr"]) if is_long else price + atr * float(cfg["trailing_atr"])
-                trailing_stop = max(protected, dynamic) if is_long else min(protected, dynamic)
-            else:
                 trailing_stop = initial_stop
+                references.append(f"宽幅防守参考 {trailing_stop:.6g}")
+            elif pnl_pct >= 5.0:
+                # 已走出大波段浮盈：用利润回撤保护（保留约 68% 浮盈，且至少留 2.5*ATR 空间）
+                profit_dist = abs(price - entry)
+                allow_pullback = max(profit_dist * giveback_ratio, eff_atr * 2.5)
+                allow_pullback = min(allow_pullback, profit_dist * 0.78)
+                trailing_stop = (price - allow_pullback) if is_long else (price + allow_pullback)
+                references.append(f"移动保盈线 {trailing_stop:.6g}（回撤保护约{int((1 - giveback_ratio) * 100)}%浮盈）")
+            else:
+                protected = entry + eff_atr * float(cfg["lock_profit_atr"]) if is_long else entry - eff_atr * float(cfg["lock_profit_atr"])
+                dynamic = price - max(eff_atr * float(cfg["trailing_atr"]), price * 0.025) if is_long else price + max(eff_atr * float(cfg["trailing_atr"]), price * 0.025)
+                trailing_stop = max(protected, dynamic) if is_long else min(protected, dynamic)
+                references.append(f"移动保护线 {trailing_stop:.6g}")
 
-            tp1_atr = float(cfg.get("tp1_atr", 3))
-            tp2_atr = float(cfg.get("tp2_atr", 6))
-            tp1 = entry + atr * tp1_atr if is_long else entry - atr * tp1_atr
-            tp2 = entry + atr * tp2_atr if is_long else entry - atr * tp2_atr
-            references.append(f"波段结构线 {initial_stop:.6g}")
-            references.append(f"硬风险线 {hard_stop:.6g}")
-            references.append(f"跟踪保护线 {trailing_stop:.6g}")
-            scaled_tp = [
-                {"label": f"目标1·减{partial_pct}%", "price": round(tp1, 8),
-                 "pct": round(abs(tp1 - entry) / entry * 100, 2), "close": partial_pct / 100},
-                {"label": f"目标2·减{partial_pct}%", "price": round(tp2, 8),
-                 "pct": round(abs(tp2 - entry) / entry * 100, 2), "close": partial_pct / 100},
-                {"label": "剩余仓位·跟踪止损", "price": round(trailing_stop, 8),
-                 "pct": None, "close": max(0, 1 - partial_pct / 50)},
+            # 2. 严格前瞻三档波段止盈（必须位于现价的盈利前方，绝不画出已过期的旧目标）
+            raw_targets: list[tuple[str, float, float]] = []
+            for label, pct, close_ratio in (
+                (f"TP1·锁利{partial_pct}%", tp1_pct, partial_pct / 100.0),
+                ("TP2·主波段减40%", tp2_pct, 0.4),
+                ("TP3·趋势大肉", tp3_pct, 0.3),
+            ):
+                t_price = entry * (1.0 + pct / 100.0) if is_long else entry * max(0.05, 1.0 - pct / 100.0)
+                is_ahead = (t_price > price * 1.012) if is_long else (t_price < price * 0.988)
+                if is_ahead:
+                    raw_targets.append((label, t_price, close_ratio))
+
+            # 若开仓基准的 1~3 档已被大幅浮盈走完（如已浮盈 +14% / +40%），从现价继续向前推演新目标
+            forward_steps = [
+                ("延伸TP1·锁利30%", max(0.04, eff_atr * 3.0 / price), 0.3),
+                ("延伸TP2·波段减40%", max(0.09, eff_atr * 6.0 / price), 0.4),
+                ("延伸TP3·趋势冲刺", max(0.16, eff_atr * 10.0 / price), 0.3),
             ]
+            while len(raw_targets) < 3:
+                step_label, step_ratio, close_r = forward_steps[len(raw_targets)]
+                base_px = raw_targets[-1][1] if raw_targets else price
+                next_px = base_px * (1.0 + step_ratio) if is_long else max(price * 0.05, base_px * (1.0 - step_ratio))
+                if (is_long and next_px > price * 1.008) or (not is_long and next_px < price * 0.992):
+                    raw_targets.append((step_label, next_px, close_r))
+                else:
+                    break
+
+            for lbl, t_px, close_r in raw_targets[:3]:
+                total_pct = round(abs(t_px - entry) / entry * 100.0, 1)
+                from_px_pct = round(abs(t_px - price) / price * 100.0, 1)
+                scaled_tp.append({
+                    "label": f"{lbl} (+{total_pct}%)",
+                    "price": round(t_px, 8),
+                    "pct": total_pct,
+                    "from_price_pct": from_px_pct,
+                    "close": close_r,
+                })
+            if scaled_tp:
+                references.append("前瞻止盈 " + " → ".join(f"{t['price']:.6g}(+{t['pct']}%)" for t in scaled_tp[:2]))
 
         if against and htf_against and confidence >= int(cfg["full_exit_confidence"]):
             verdict, cls, management_action = "平仓", "danger", "exit"
@@ -415,7 +481,8 @@ class AIAnalyst:
                 lows: np.ndarray = None, volumes: np.ndarray = None,
                 funding_rate: float = None, htf_closes: np.ndarray = None,
                 news: list = None, sentiment: dict = None,
-                position: dict = None, position_management: dict = None) -> dict:
+                position: dict = None, position_management: dict = None,
+                habit_profile: dict = None) -> dict:
         if len(closes) < 60:
             return {"summary": "数据不足，等待K线积累...", "sections": [], "action": "观望", "confidence": 0}
 
@@ -631,28 +698,37 @@ class AIAnalyst:
 
         # 操作建议(持仓优先: 有持仓则给出持仓专属建议)
         entry_plan = self._build_entry_plan(
-            action, confidence, price, atr, supports, resistances, htf_ribbon
+            action, confidence, price, atr, supports, resistances, htf_ribbon,
+            habit_profile=habit_profile,
         )
         position_advice = None
         if position:
             position_advice = self._position_advice(
                 action, confidence, position, price, atr, supports, resistances,
-                htf_ribbon, position_management)
+                htf_ribbon, position_management, habit_profile=habit_profile)
             advice = position_advice["text"]
         elif action == "偏多":
+            tp3_txt = f"，延伸目标3 {entry_plan['tp3']}" if entry_plan.get("tp3") else ""
             advice = (
                 f"等待回踩入场区后再做多，避免直接追价。"
-                f"止损参考{entry_plan['stop_loss'] or '--'}，"
-                f"目标1 {entry_plan['tp1'] or '--'}，目标2 {entry_plan['tp2'] or '--'}。"
+                f"防守止损参考{entry_plan['stop_loss'] or '--'}，"
+                f"目标1 {entry_plan['tp1'] or '--'}，目标2 {entry_plan['tp2'] or '--'}{tp3_txt}。"
             )
         elif action == "偏空":
+            tp3_txt = f"，延伸目标3 {entry_plan['tp3']}" if entry_plan.get("tp3") else ""
             advice = (
                 f"等待反弹入场区后再做空，避免直接追价。"
-                f"止损参考{entry_plan['stop_loss'] or '--'}，"
-                f"目标1 {entry_plan['tp1'] or '--'}，目标2 {entry_plan['tp2'] or '--'}。"
+                f"防守止损参考{entry_plan['stop_loss'] or '--'}，"
+                f"目标1 {entry_plan['tp1'] or '--'}，目标2 {entry_plan['tp2'] or '--'}{tp3_txt}。"
             )
         else:
-            advice = "当前信号不明确，建议空仓观望，等待趋势确认后再入场。切忌追涨杀跌。"
+            advice = "当前多空信号不明确，保持观望，等待突破或回调至关键支撑/阻力位再择机介入。"
+        if isinstance(habit_profile, dict) and habit_profile.get("insights"):
+            sections.append({
+                "title": "个人交易习惯适配",
+                "icon": "habit",
+                "text": "；".join(habit_profile["insights"]) + "。",
+            })
 
         if position is None and entry_plan["status"] == "WAIT":
             advice = "当前没有满足风险收益比的入场结构，建议等待新的收盘K线确认。"
@@ -680,4 +756,5 @@ class AIAnalyst:
             "entry_plan": entry_plan,
             "position": position,
             "position_advice": position_advice,
+            "habit_profile": habit_profile,
         }

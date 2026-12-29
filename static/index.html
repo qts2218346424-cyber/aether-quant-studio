@@ -10,16 +10,18 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/css/01-base-and-tokens.css">
-  <link rel="stylesheet" href="/static/css/02-layout-and-header.css">
-  <link rel="stylesheet" href="/static/css/03-chart-and-panels.css">
-  <link rel="stylesheet" href="/static/css/04-modals-and-obsidian.css">
-  <link rel="stylesheet" href="/static/css/05-theme-light-and-safety.css">
-  <link rel="stylesheet" href="/static/css/06-aether-ui-polish.css">
-  <link rel="stylesheet" href="/static/css/07-v3-workspace.css">
+  <link rel="stylesheet" href="/static/css/01-base-and-tokens.css?v=20261212g">
+  <link rel="stylesheet" href="/static/css/02-layout-and-header.css?v=20261212g">
+  <link rel="stylesheet" href="/static/css/03-chart-and-panels.css?v=20261212g">
+  <link rel="stylesheet" href="/static/css/04-modals-and-obsidian.css?v=20261224r8">
+  <link rel="stylesheet" href="/static/css/05-theme-light-and-safety.css?v=20261212g">
+  <link rel="stylesheet" href="/static/css/06-aether-ui-polish.css?v=20261212g">
+  <link rel="stylesheet" href="/static/css/07-v3-workspace.css?v=20261228a">
+  <link rel="stylesheet" href="/static/css/08-simple-mode.css?v=20261228a">
+  <link rel="stylesheet" href="/static/css/09-market-brief.css?v=20261224r8">
 </head>
 <body>
-<script>try{if(localStorage.getItem('quant_theme')==='light'){document.body.classList.add('theme-light');document.documentElement.style.colorScheme='light';}else{document.documentElement.style.colorScheme='dark';}}catch(_){}</script>
+<script>try{if(localStorage.getItem('quant_theme')==='light'){document.body.classList.add('theme-light');document.documentElement.style.colorScheme='light';}else{document.documentElement.style.colorScheme='dark';}if(localStorage.getItem('aether_ui_mode')!=='pro'){document.body.classList.add('ui-simple-mode');}}catch(_){}</script>
 <div class="header">
   <div class="header-left">
     <div class="logo"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 12 12 22 2 12"></polygon><circle cx="12" cy="12" r="3"></circle></svg></span>AETHER<span>QUANT</span><span class="logo-badge">STUDIO</span></div>
@@ -29,27 +31,44 @@
       <span class="mode-label" id="trading-mode-label">只读预览 (READONLY)</span>
       <span style="font-size:8px;opacity:0.7">▾</span>
       <div class="mode-dropdown-menu" id="mode-dropdown-menu" style="display:none">
-        <div class="mode-opt" onclick="selectTradingMode('READONLY', event)">👁️ 只读预览 (READONLY)</div>
-        <div class="mode-opt" onclick="selectTradingMode('SHADOW', event)">👤 影子观察 (SHADOW)</div>
-        <div class="mode-opt" onclick="selectTradingMode('PAPER', event)">📝 模拟实盘 (PAPER)</div>
-        <div class="mode-opt" onclick="selectTradingMode('MICRO_LIVE', event)">⚡ 小微实盘 (MICRO_LIVE)</div>
-        <div class="mode-opt" onclick="selectTradingMode('LIVE', event)">🔥 全额实盘 (LIVE)</div>
+        <div class="mode-menu-head">
+          <span>交易执行模式切换</span>
+          <button type="button" class="mode-menu-link" onclick="openSimulationWorkspace(event)">独立工作台 →</button>
+        </div>
+        <div class="mode-opt" data-mode="READONLY" onclick="selectTradingMode('READONLY', event)">
+          <span class="mode-opt-title">👁️ 只读预览 (READONLY)</span>
+          <small>仅看盘与分析，禁止任何下单与自动交易</small>
+        </div>
+        <div class="mode-opt" data-mode="SHADOW" onclick="selectTradingMode('SHADOW', event)">
+          <span class="mode-opt-title">👤 影子观察 (SHADOW)</span>
+          <small>记录策略模拟信号，不向交易所发送订单</small>
+        </div>
+        <div class="mode-opt" data-mode="PAPER" onclick="selectTradingMode('PAPER', event)">
+          <span class="mode-opt-title">📝 模拟实盘 (PAPER)</span>
+          <small>记录模拟成交回执，不向交易所提交订单</small>
+        </div>
+        <div class="mode-opt" data-mode="MICRO_LIVE" onclick="selectTradingMode('MICRO_LIVE', event)">
+          <span class="mode-opt-title">⚡ 小微实盘 (MICRO_LIVE)</span>
+          <small>受限小额真实资金试运行，严格风控上限</small>
+        </div>
+        <div class="mode-opt" data-mode="LIVE" onclick="selectTradingMode('LIVE', event)">
+          <span class="mode-opt-title">🔥 全额实盘 (LIVE)</span>
+          <small>真实资金按完整策略参数与仓位规则执行</small>
+        </div>
       </div>
     </div>
     <span class="workspace-mode" style="font-size:11px;color:var(--text-2);padding:3px 8px;background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:6px" id="htf-label">高周期: --</span>
-    <nav class="v3-workspace-nav" id="v3-workspace-nav" role="tablist" aria-label="核心工作区切换">
-      <button type="button" class="v3-ws-tab" data-workspace="radar" role="tab" aria-selected="false" onclick="switchWorkspace('radar')">📡 选币雷达</button>
-      <button type="button" class="v3-ws-tab active" data-workspace="terminal" role="tab" aria-selected="true" onclick="switchWorkspace('terminal')">📈 看盘交易</button>
-      <button type="button" class="v3-ws-tab" data-workspace="risk" role="tab" aria-selected="false" onclick="switchWorkspace('risk')">🛡️ 仓位风控</button>
-      <button type="button" class="v3-ws-tab" data-workspace="content" role="tab" aria-selected="false" onclick="switchWorkspace('content')">✍️ 内容运营</button>
-    </nav>
+    <div class="ui-mode-switcher" id="ui-mode-switcher" role="group" aria-label="界面复杂度模式切换">
+      <button type="button" class="ui-mode-btn active" id="btn-ui-mode-simple" data-ui-mode="simple" onclick="setUiMode('simple')" title="看盘与手动委托">简洁交易</button>
+      <button type="button" class="ui-mode-btn" id="btn-ui-mode-pro" data-ui-mode="pro" onclick="setUiMode('pro')" title="完整量化指标、雷达、风控与工作台">专业版</button>
+    </div>
   </div>
 
   <!-- 正中风控控制中枢胶囊 (急停 + 熔断 + Jev风控 + 自动交易) -->
   <div class="header-center">
     <div class="control-capsule">
       <!-- 常驻紧急急停按钮 (Emergency Kill Switch) -->
-      <button type="button" class="emergency-kill-badge" id="emergency-kill-badge" onclick="onEmergencyKillClick()" title="一键紧急急停 (Kill Switch): 瞬间关闭自动交易、并发撤单、可选市价全平">
+      <button type="button" class="emergency-kill-badge" id="emergency-kill-badge" onclick="onEmergencyKillClick()" title="停止自动交易，可选仅平已核实的 AI 仓">
         🚨 <span id="emergency-kill-text">紧急急停</span>
       </button>
 
@@ -61,68 +80,22 @@
 
       <div class="auto-badge off" id="typesafe-badge" onclick="toggleTypeSafeQuick()" title="点击快捷切换 TypeSafe Jev 决策审查模式">🧠 Jev 风控: 关</div>
       <div class="auto-badge off" id="auto-badge" onclick="toggleAuto()" title="点击快捷开启/关闭实盘量化自动交易">自动交易: 关</div>
+      <button type="button" class="v3-approval-badge" id="hybrid-approval-badge" onclick="openHybridApprovalsPanel()" title="查看人工待确认开仓/加仓/减仓队列">
+        🙋 待审批: <span id="hybrid-approval-count">0</span>
+      </button>
     </div>
     <span id="grid-badge" style="display:none;font-size:11px;color:#f0b90b;margin-left:6px;cursor:default"></span>
   </div>
 
   <div class="header-right">
+    <button id="st-more" type="button" aria-expanded="false" onclick="this.setAttribute('aria-expanded', document.body.classList.toggle('st-expanded'))">更多</button>
+    <button type="button" id="btn-simple-brief" onclick="switchWorkspace('brief')">
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M5 7h10M5 10h4m-4 3h4m3-3h3v3h-3z"/></svg>市场简报
+    </button>
+    <button type="button" class="simple-guide-btn" id="btn-simple-sim" onclick="switchWorkspace('simulation')" title="打开独立模拟实盘与模式切换界面">🧪 模拟中心</button>
+    <button type="button" class="simple-guide-btn" id="btn-simple-reports" onclick="switchWorkspace('reports')" title="打开独立复盘与研报界面">📑 复盘研报</button>
+    <button type="button" class="simple-guide-btn" id="btn-simple-guide" onclick="openSimpleOnboarding()" title="查看 3 步快速上手指南">❓ 3步上手</button>
     <button type="button" class="cmd-trigger-btn" id="cmd-palette-trigger" onclick="openCommandPalette()" title="全局快捷指令与合约秒切 (快捷键: Ctrl+K 或 ?)"><span>🔍 快捷指令</span><kbd class="cmd-trigger-kbd">Ctrl K</kbd></button>
-    <button class="obsidian-btn" id="obsidian-btn" type="button" onclick="openObsidianHub()" title="Obsidian 知识库策略与习惯追踪">
-      <span class="obsidian-dot" id="obsidian-dot"></span> 📓 知识库
-    </button>
-    <button class="obsidian-btn" id="evo-quick-btn" type="button" onclick="openObsidianHub('evolution')" title="备选策略历史回测与自动改进工作台" style="background:linear-gradient(135deg,rgba(124,58,237,.18),rgba(37,99,235,.18));border-color:rgba(139,92,246,.4);color:#c084fc">
-      ⚡ 策略自进化
-    </button>
-    <div class="reports-hub-dropdown">
-      <button class="reports-hub-btn" id="reports-hub-btn" type="button" onclick="toggleReportsDropdown(event)" title="每日报告、图表与博客工作室">
-        📑 复盘与研报 <span style="font-size:10px">▾</span>
-      </button>
-      <div class="reports-dropdown-menu" id="reports-dropdown-menu" style="display:none">
-        <div class="rep-menu-item" onclick="openObsidianHub('evolution'); closeReportsDropdown();">
-          <span class="rep-icon">🧪</span>
-          <div class="rep-text">
-            <strong style="color:#c084fc">策略自进化与回测</strong>
-            <small>历史数据模拟跑批与AI自动改进</small>
-          </div>
-        </div>
-        <div class="rep-menu-item" onclick="showDailyReport(); closeReportsDropdown();">
-          <span class="rep-icon">📊</span>
-          <div class="rep-text">
-            <strong>每日交易报告</strong>
-            <small>今日实盘战报与盈亏胜率</small>
-          </div>
-        </div>
-        <div class="rep-menu-item" onclick="window.open('/api/export_trades_html','_blank'); closeReportsDropdown();">
-          <span class="rep-icon">🌐</span>
-          <div class="rep-text">
-            <strong>交互式 HTML 图表</strong>
-            <small>全景K线买卖点与大盘意图</small>
-          </div>
-        </div>
-        <div class="rep-menu-item" onclick="window.open('/api/export_trades_md','_blank'); closeReportsDropdown();">
-          <span class="rep-icon">📝</span>
-          <div class="rep-text">
-            <strong>Markdown 每日总结</strong>
-            <small>交易反思与结构化文本日记</small>
-          </div>
-        </div>
-        <div class="rep-menu-divider"></div>
-        <div class="rep-menu-item" onclick="syncCurrentTradesToObsidian(); closeReportsDropdown();">
-          <span class="rep-icon">📓</span>
-          <div class="rep-text">
-            <strong style="color:#a78bfa">同步至 Obsidian 知识库</strong>
-            <small>自动归档复盘与五维习惯评分</small>
-          </div>
-        </div>
-        <div class="rep-menu-item" onclick="generateBlog(); closeReportsDropdown();">
-          <span class="rep-icon">✍️</span>
-          <div class="rep-text">
-            <strong style="color:#f0b90b">币安广场博客工作室</strong>
-            <small>生成1280x720封面并直发广场</small>
-          </div>
-        </div>
-      </div>
-    </div>
     <!-- 无障碍色彩切换开关 -->
     <button class="a11y-color-btn" id="btn-toggle-a11y" type="button" onclick="toggleColorBlindMode()" title="切换 红绿 / 蓝橙 (a11y 色弱友好配色)">
       <span id="a11y-color-indicator" style="width:8px;height:8px;border-radius:50%;background:#10b981;display:inline-block"></span>
@@ -149,7 +122,156 @@
   </div>
 </div>
 
+<div class="v3-app-shell" id="v3-app-shell">
+  <!-- 左侧独立多界面导航栏 -->
+  <aside class="v3-sidebar-rail" id="v3-sidebar-rail" aria-label="多界面工作区导航">
+    <nav class="v3-workspace-nav" id="v3-workspace-nav" role="tablist" aria-label="核心工作区切换">
+      <button type="button" class="v3-ws-tab active" data-workspace="terminal" role="tab" aria-selected="true" onclick="switchWorkspace('terminal')" title="看盘与闪电交易主界面">
+        <span class="ws-icon">📈</span><span class="ws-text">看盘交易</span>
+      </button>
+      <button type="button" class="v3-ws-tab" data-workspace="brief" role="tab" aria-selected="false" onclick="switchWorkspace('brief')" title="市场要闻、反转观察和 Gmail 推送">
+        <span class="ws-icon">📰</span><span class="ws-text">市场简报</span>
+      </button>
+      <button type="button" class="v3-ws-tab" data-workspace="radar" role="tab" aria-selected="false" onclick="switchWorkspace('radar')" title="大盘 Regime 定调与 5 维选币雷达">
+        <span class="ws-icon">📡</span><span class="ws-text">选币雷达</span>
+      </button>
+      <button type="button" class="v3-ws-tab" data-workspace="risk" role="tab" aria-selected="false" onclick="switchWorkspace('risk')" title="风控预设、R 仓位计算与审批队列">
+        <span class="ws-icon">🛡️</span><span class="ws-text">仓位风控</span>
+      </button>
+      <button type="button" class="v3-ws-tab" data-workspace="simulation" role="tab" aria-selected="false" onclick="switchWorkspace('simulation')" title="只读 / 影子 / 模拟实盘 / 实盘独立控制中心">
+        <span class="ws-icon">🧪</span><span class="ws-text">模拟实盘</span>
+      </button>
+      <button type="button" class="v3-ws-tab" data-workspace="reports" role="tab" aria-selected="false" onclick="switchWorkspace('reports')" title="每日复盘战报、K线交互图与策略自进化">
+        <span class="ws-icon">📑</span><span class="ws-text">复盘研报</span>
+      </button>
+      <button type="button" class="v3-ws-tab" data-workspace="content" role="tab" aria-selected="false" onclick="switchWorkspace('content')" title="观点兑现追踪与币安广场内容工作室">
+        <span class="ws-icon">✍️</span><span class="ws-text">内容运营</span>
+      </button>
+    </nav>
+
+    <div class="v3-rail-footer">
+      <div class="reports-hub-dropdown">
+        <button class="reports-hub-btn" id="reports-hub-btn" type="button" onclick="toggleReportsDropdown(event)" title="复盘导出与快捷工具菜单">
+          <span class="ws-icon">🧰</span><span class="ws-text">研报工具 ▸</span>
+        </button>
+        <div class="reports-dropdown-menu" id="reports-dropdown-menu" style="display:none">
+          <div class="rep-menu-item" onclick="switchWorkspace('reports', 'daily'); closeReportsDropdown();">
+            <span class="rep-icon">📑</span>
+            <div class="rep-text">
+              <strong style="color:#38bdf8">进入复盘与研报独立工作台</strong>
+              <small>宽屏查看战报、知识库与回测全貌</small>
+            </div>
+          </div>
+          <div class="rep-menu-divider"></div>
+          <div class="rep-menu-item" onclick="openObsidianHub('evolution'); closeReportsDropdown();">
+            <span class="rep-icon">🧪</span>
+            <div class="rep-text">
+              <strong style="color:#c084fc">策略自进化与回测</strong>
+              <small>历史数据模拟跑批与AI自动改进</small>
+            </div>
+          </div>
+          <div class="rep-menu-item" onclick="showDailyReport(); closeReportsDropdown();">
+            <span class="rep-icon">📊</span>
+            <div class="rep-text">
+              <strong>每日交易报告</strong>
+              <small>今日实盘战报与盈亏胜率</small>
+            </div>
+          </div>
+          <div class="rep-menu-item" onclick="window.open('/api/export_trades_html','_blank'); closeReportsDropdown();">
+            <span class="rep-icon">🌐</span>
+            <div class="rep-text">
+              <strong>交互式 HTML 图表</strong>
+              <small>全景K线买卖点与大盘意图</small>
+            </div>
+          </div>
+          <div class="rep-menu-item" onclick="window.open('/api/export_trades_md','_blank'); closeReportsDropdown();">
+            <span class="rep-icon">📝</span>
+            <div class="rep-text">
+              <strong>Markdown 每日总结</strong>
+              <small>交易反思与结构化文本日记</small>
+            </div>
+          </div>
+          <div class="rep-menu-divider"></div>
+          <div class="rep-menu-item" onclick="syncCurrentTradesToObsidian(); closeReportsDropdown();">
+            <span class="rep-icon">📓</span>
+            <div class="rep-text">
+              <strong style="color:#a78bfa">同步至 Obsidian 知识库</strong>
+              <small>自动归档复盘与五维习惯评分</small>
+            </div>
+          </div>
+          <div class="rep-menu-item" onclick="generateBlog(); closeReportsDropdown();">
+            <span class="rep-icon">✍️</span>
+            <div class="rep-text">
+              <strong style="color:#f0b90b">币安广场博客工作室</strong>
+              <small>生成1280x720封面并直发广场</small>
+            </div>
+          </div>
+        </div>
+      </div>
+      <button class="obsidian-btn" id="obsidian-btn" type="button" onclick="openObsidianHub()" title="Obsidian 知识库策略与习惯追踪">
+        <span class="obsidian-dot" id="obsidian-dot"></span><span class="ws-icon">📓</span><span class="ws-text">知识库</span>
+      </button>
+      <button class="obsidian-btn" id="evo-quick-btn" type="button" onclick="switchWorkspace('reports', 'evolution')" title="备选策略历史回测与自动改进工作台">
+        <span class="ws-icon">⚡</span><span class="ws-text">自进化</span>
+      </button>
+    </div>
+  </aside>
+
+  <div class="v3-app-viewport" id="v3-app-viewport">
+    <!-- 小白版处于非看盘工作区时的返回条 -->
+    <div class="v3-simple-subpage-bar" id="v3-simple-subpage-bar">
+      <button type="button" class="v3-btn sm primary" onclick="switchWorkspace('terminal')">← 返回极简看盘下单</button>
+      <div class="v3-simple-subpage-pills">
+        <button type="button" class="v3-btn sm" onclick="switchWorkspace('simulation')">🧪 模拟实盘中心</button>
+        <button type="button" class="v3-btn sm" onclick="switchWorkspace('reports')">📑 复盘与研报</button>
+        <button type="button" class="v3-btn sm" onclick="switchWorkspace('radar')">📡 选币雷达</button>
+      </div>
+    </div>
+
 <div class="main" id="workspace-terminal">
+  <!-- 小白版顶部精简资产与热门选币条 -->
+  <section id="simple-top-bar" class="simple-top-bar" aria-label="账户与热门币种快捷栏">
+    <div class="simple-stats-group">
+      <div class="simple-stat-item">
+        <span class="simple-stat-label">我的资金</span>
+        <strong class="simple-stat-val" id="simple-stat-balance">--</strong>
+      </div>
+      <div class="simple-stat-sep"></div>
+      <div class="simple-stat-item">
+        <span class="simple-stat-label">当前盈亏</span>
+        <strong class="simple-stat-val" id="simple-stat-upnl">--</strong>
+      </div>
+      <div class="simple-stat-sep"></div>
+      <div class="simple-stat-item">
+        <span class="simple-stat-label">可用余额</span>
+        <strong class="simple-stat-val" id="simple-stat-avail">--</strong>
+      </div>
+    </div>
+    <div class="simple-coin-picker">
+      <form class="st-find" onsubmit="event.preventDefault();simpleFindSymbol(this)">
+        <input name="pair" aria-label="搜索合约" autocomplete="off" placeholder="输入币种" maxlength="24" required>
+        <button type="submit">切换</button>
+      </form>
+      <div class="simple-coin-pills" id="simple-coin-pills" role="group" aria-label="热门币种快捷切换">
+        <button type="button" class="simple-coin-pill active" data-symbol="BTCUSDT" onclick="simpleSelectSymbol('BTCUSDT')">BTC</button>
+        <button type="button" class="simple-coin-pill" data-symbol="ETHUSDT" onclick="simpleSelectSymbol('ETHUSDT')">ETH</button>
+        <button type="button" class="simple-coin-pill" data-symbol="SOLUSDT" onclick="simpleSelectSymbol('SOLUSDT')">SOL</button>
+        <button type="button" class="simple-coin-pill" data-symbol="BNBUSDT" onclick="simpleSelectSymbol('BNBUSDT')">BNB</button>
+        <button type="button" class="simple-coin-pill" data-symbol="DOGEUSDT" onclick="simpleSelectSymbol('DOGEUSDT')">DOGE</button>
+      </div>
+      <select id="simple-symbol-select" class="simple-symbol-select" aria-label="选择更多币种" onchange="simpleSelectSymbol(this.value)">
+        <option value="BTCUSDT">BTCUSDT</option>
+      </select>
+      <button type="button" id="simple-toggle-trade-btn" class="simple-layout-btn" onclick="toggleSimpleTradePanel()" title="收起或展开右侧手动下单栏">收起下单栏 ⇥</button>
+    </div>
+    <button id="st-jump" type="button" onclick="document.getElementById('simple-trade-panel').scrollIntoView({block:'start'})">手动下单 ↓</button>
+    <div id="simple-readonly-banner" class="simple-readonly-banner" style="display:none">
+      <span>当前为只读或影子模式</span>
+      <button type="button" class="simple-paper-cta" onclick="simpleSwitchToPaper()">🧪 一键切模拟练手</button>
+    </div>
+    <div id="simple-held-strip" class="simple-held-strip" style="display:none" aria-label="我的持仓快速切换"></div>
+  </section>
+
   <!-- Stats Bar -->
   <div class="stats-bar">
     <div class="stat"><span class="label" data-i18n="balance">余额</span><span class="val" id="s-balance">--</span></div>
@@ -189,10 +311,9 @@
     </div>
     <div class="chart-toolbar" data-chart-panel="chart">
       <div class="chart-timeframes" aria-label="Timeframe">
-        <button class="chart-timeframe" data-chart-interval="1m" onclick="selectChartInterval('1m')" data-i18n="timeframe1m">1分</button>
-        <button class="chart-timeframe" data-chart-interval="5m" onclick="selectChartInterval('5m')" data-i18n="timeframe5m">5分</button>
         <button class="chart-timeframe" data-chart-interval="15m" onclick="selectChartInterval('15m')" data-i18n="timeframe15m">15分</button>
         <button class="chart-timeframe" data-chart-interval="1h" onclick="selectChartInterval('1h')" data-i18n="timeframe1h">1小时</button>
+        <button class="chart-timeframe active" data-chart-interval="2h" onclick="selectChartInterval('2h')" data-i18n="timeframe2h">2小时</button>
         <button class="chart-timeframe" data-chart-interval="4h" onclick="selectChartInterval('4h')" data-i18n="timeframe4h">4小时</button>
         <button class="chart-timeframe" data-chart-interval="1d" onclick="selectChartInterval('1d')" data-i18n="timeframe1d">1天</button>
         <button class="chart-timeframe" data-chart-interval="1w" onclick="selectChartInterval('1w')" data-i18n="timeframe1w">1周</button>
@@ -205,8 +326,8 @@
       </div>
       <select id="symbol-select" onchange="loadKlines(); loadAIAnalysis()"></select>
       <select id="interval-select">
-        <option value="1m">1m</option><option value="5m" selected>5m</option>
-        <option value="15m">15m</option><option value="1h">1h</option><option value="4h">4h</option><option value="1d">1d</option><option value="1w">1w</option>
+        <option value="1m">1m</option><option value="5m">5m</option>
+        <option value="15m">15m</option><option value="1h">1h</option><option value="2h" selected>2h</option><option value="4h">4h</option><option value="1d">1d</option><option value="1w">1w</option>
       </select>
       <button class="btn-sm" onclick="loadKlines()" data-i18n="refresh">刷新</button>
       <button id="chart-order-mode" class="chart-order-mode" onclick="toggleChartOrderMode()" data-i18n="chartOrder">图上开单</button>
@@ -239,14 +360,14 @@
       <span class="line-control-title" data-i18n="chartLines">图表线条</span>
       <label><input type="checkbox" data-chart-line="entry" checked onchange="setChartLineVisibility('entry', this.checked)"><span data-i18n="entryLine">我的开仓线</span></label>
       <label><input type="checkbox" data-chart-line="stop" checked onchange="setChartLineVisibility('stop', this.checked)"><span data-i18n="stopLine">止损线</span></label>
-      <label><input type="checkbox" data-chart-line="takeProfit" onchange="setChartLineVisibility('takeProfit', this.checked)"><span data-i18n="takeProfitLines">止盈线</span></label>
-      <label><input type="checkbox" data-chart-line="levels" checked onchange="setChartLineVisibility('levels', this.checked)"><span data-i18n="supportResistanceLines">支撑 / 压力</span></label>
+      <label><input type="checkbox" data-chart-line="takeProfit" checked onchange="setChartLineVisibility('takeProfit', this.checked)"><span data-i18n="takeProfitLines">止盈线</span></label>
+      <label><input type="checkbox" data-chart-line="levels" onchange="setChartLineVisibility('levels', this.checked)"><span data-i18n="supportResistanceLines">支撑 / 压力</span></label>
       <label><input type="checkbox" data-chart-line="ema" checked onchange="setChartLineVisibility('ema', this.checked)"><span data-i18n="emaLines">EMA 均线</span></label>
       <label><input type="checkbox" data-chart-line="boll" onchange="setChartLineVisibility('boll', this.checked)"><span>BOLL 布林带</span></label>
-      <label><input type="checkbox" data-chart-line="tradeMarkers" checked onchange="setChartLineVisibility('tradeMarkers', this.checked)"><span>买卖点打点</span></label>
+      <label><input type="checkbox" data-chart-line="tradeMarkers" onchange="setChartLineVisibility('tradeMarkers', this.checked)"><span>买卖点打点</span></label>
       <label><input type="checkbox" data-chart-line="vwap" onchange="setChartLineVisibility('vwap', this.checked)"><span data-i18n="vwapLine">VWAP</span></label>
-      <label><input type="checkbox" data-chart-line="denseZones" checked onchange="setChartLineVisibility('denseZones', this.checked)"><span data-i18n="denseVolumeZones">密集成交区</span></label>
-      <label><input type="checkbox" data-chart-line="swingPoints" checked onchange="setChartLineVisibility('swingPoints', this.checked)"><span data-i18n="swingPoints">趋势高低点</span></label>
+      <label><input type="checkbox" data-chart-line="denseZones" onchange="setChartLineVisibility('denseZones', this.checked)"><span data-i18n="denseVolumeZones">密集成交区</span></label>
+      <label><input type="checkbox" data-chart-line="swingPoints" onchange="setChartLineVisibility('swingPoints', this.checked)"><span data-i18n="swingPoints">趋势高低点</span></label>
       <span style="border-left:1px solid var(--border);height:14px;margin:0 4px"></span>
       <span class="line-control-title">副图指标:</span>
       <button type="button" class="btn-sub-ind active" id="sub-ind-vol" onclick="switchSubIndicator('vol')">VOL 成交量</button>
@@ -288,6 +409,33 @@
     </div>
      <div class="status-banner" data-chart-panel="chart"><span>●</span><strong data-i18n="positionProtection">持仓保护模式</strong><span data-i18n="positionProtectionCopy">当前界面仅用于参数与系统预览，不会修改、平仓或新增当前持仓。</span></div>
     <div class="advice-bar" id="advice-bar" data-chart-panel="chart"><span class="advice-loading" data-i18n="aiLoading">AI 建议加载中...</span></div>
+    <!-- 小白版 AI 大白话方向条 -->
+    <div class="simple-ai-strip" id="simple-ai-strip" data-chart-panel="chart">
+      <div class="simple-ai-left">
+        <span class="simple-ai-tag" id="simple-ai-headline">🤖 AI 正在看盘...</span>
+        <span class="simple-ai-sub" id="simple-ai-sub">正在结合近期趋势评估涨跌概率</span>
+      </div>
+      <button type="button" class="simple-ai-apply-btn" id="simple-ai-apply-btn" onclick="simpleApplyAiLevels()" title="把 AI 建议的止盈止损价自动填入右侧下单卡">✨ 填入建议止盈止损</button>
+    </div>
+    <!-- 小白版 4 维实时市场脉冲条 -->
+    <div class="simple-market-pulse" id="simple-market-pulse" data-chart-panel="chart" aria-label="实时市场信息概览">
+      <div class="sp-item">
+        <div class="sp-head"><span>🌤️ 大盘风向</span><strong class="sp-val" id="sp-regime-val">加载中</strong></div>
+        <div class="sp-sub" id="sp-regime-sub">BTC/ETH 整体温度</div>
+      </div>
+      <div class="sp-item">
+        <div class="sp-head"><span>🐋 主力资金</span><strong class="sp-val" id="sp-smart-val">--</strong></div>
+        <div class="sp-sub" id="sp-smart-sub">大户持仓与资金流向</div>
+      </div>
+      <div class="sp-item">
+        <div class="sp-head"><span>💸 资金费率</span><strong class="sp-val" id="sp-funding-val">--</strong></div>
+        <div class="sp-sub" id="sp-funding-sub">当前多空持仓成本</div>
+      </div>
+      <div class="sp-item">
+        <div class="sp-head"><span>🎯 支撑/压力</span><strong class="sp-val" id="sp-levels-val">--</strong></div>
+        <div class="sp-sub" id="sp-levels-sub">参考防守位与阻力位</div>
+      </div>
+    </div>
     <div class="chart-canvas-shell" data-chart-panel="chart">
       <div class="chart-tool-rail" aria-label="Chart drawing tools">
         <button class="chart-rail-tool active" type="button" data-tool="cursor" onclick="selectChartTool('cursor', this)" data-i18n-title="chartCursor" title="光标">＋</button>
@@ -298,6 +446,7 @@
         <button class="chart-rail-tool" type="button" data-tool="clear" onclick="clearChartDrawings()" title="清除画线与测量">✕</button>
       </div>
       <div class="chart-plot-wrap">
+        <div id="chart-load-state" role="status" hidden></div>
         <div id="chart-tool-toast" class="chart-tool-toast" style="display:none"></div>
         <div id="chart-measure-hud" style="display:none;position:absolute;z-index:20;background:rgba(15,23,42,0.94);border:1px solid #8b5cf6;border-radius:6px;padding:8px 12px;color:#fff;font-size:11px;box-shadow:0 8px 24px rgba(0,0,0,0.6);pointer-events:auto">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:4px">
@@ -372,6 +521,23 @@
       </div>
     </div>
     <div class="side-content" id="side-positions" style="display:none">
+       <div id="pro-pos-toolbar" class="pro-pos-toolbar">
+         <div class="pro-pos-filters" role="group" aria-label="专业版持仓筛选">
+           <button type="button" class="simple-rank-chip active" data-pro-pos-filter="all" onclick="setProPosFilter('all')">全部</button>
+           <button type="button" class="simple-rank-chip" data-pro-pos-filter="profit" onclick="setProPosFilter('profit')">浮盈</button>
+           <button type="button" class="simple-rank-chip" data-pro-pos-filter="loss" onclick="setProPosFilter('loss')">浮亏</button>
+           <button type="button" class="simple-rank-chip" data-pro-pos-filter="unprotected" onclick="setProPosFilter('unprotected')">未设保护</button>
+         </div>
+         <div class="pro-pos-sort-row">
+           <select id="pro-pos-sort" class="simple-pos-sort" onchange="setProPosSort(this.value)" aria-label="专业版持仓排序">
+             <option value="pnl_desc">盈亏 ↓</option>
+             <option value="pnl_asc">盈亏 ↑</option>
+             <option value="pct_desc">涨跌幅 ↓</option>
+             <option value="notional_desc">仓位价值 ↓</option>
+           </select>
+           <button type="button" class="simple-opp-refresh" onclick="refreshAllPositionProtections(true)" title="同步币安条件单">🔄 同步保护</button>
+         </div>
+       </div>
        <div id="pos-list"><div class="empty-state" data-i18n="noPositions">暂无持仓</div></div>
     </div>
     <div class="side-content" id="side-rankings" style="display:none">
@@ -400,6 +566,294 @@
       <div id="rec-list"><div class="empty-state">点击刷新扫描全市场...</div></div>
     </div>
   </div>
+
+  <aside id="simple-trade-panel" class="simple-trade-panel" aria-label="持仓管理与手动下单">
+    <div class="st-card-head">
+      <div class="st-symbol-wrap"><strong class="st-symbol" id="st-symbol">BTCUSDT</strong><span class="st-price" id="st-price">--</span></div>
+      <div class="st-head-actions">
+        <span class="st-mode-pill readonly" id="st-mode-pill">只读</span>
+        <button type="button" class="st-collapse-btn" onclick="toggleSimpleTradePanel(true)" title="收起右侧面板，释放全宽看图与看机会">⇥</button>
+      </div>
+    </div>
+    <div id="st-panel-tabs" class="st-panel-tabs" style="display:none" role="tablist" aria-label="面板功能切换">
+      <button type="button" class="st-panel-tab active" id="st-tab-manage" data-panel-tab="manage" onclick="setRightPanelTab('manage')">🛡️ 管理持仓</button>
+      <button type="button" class="st-panel-tab" id="st-tab-open" data-panel-tab="open" onclick="setRightPanelTab('open')">➕ 加仓 / 开新仓</button>
+    </div>
+    <div id="st-manage-view" class="st-manage-view" style="display:none">
+      <div id="st-mgr-hud" class="st-mgr-hud"></div>
+      <div id="st-mgr-orders" class="st-mgr-orders"></div>
+      <div class="st-mgr-section">
+        <div class="st-step-label">
+          <span>快速部分平仓</span>
+          <span class="st-avail-hint" id="st-mgr-close-hint">点选比例立即测算</span>
+        </div>
+        <div class="st-amount-pills" id="st-mgr-close-pills">
+          <button type="button" class="st-pill" data-mgr-close="25" onclick="mgrSelectClosePct(25)">25%</button>
+          <button type="button" class="st-pill active" data-mgr-close="50" onclick="mgrSelectClosePct(50)">50%</button>
+          <button type="button" class="st-pill" data-mgr-close="75" onclick="mgrSelectClosePct(75)">75%</button>
+          <button type="button" class="st-pill" data-mgr-close="100" onclick="mgrSelectClosePct(100)">全平</button>
+        </div>
+        <div class="st-mgr-close-bar">
+          <span id="st-mgr-close-est" class="st-mgr-est-text">--</span>
+          <button type="button" id="st-mgr-close-btn" class="st-mgr-close-btn" onclick="mgrSubmitPartialClose()">确认平 50%</button>
+        </div>
+      </div>
+      <div class="st-mgr-section">
+        <div class="st-step-label">
+          <span>止盈止损设置（标记价触发）</span>
+          <span class="st-avail-hint" id="st-mgr-prot-qty-hint">整仓保护</span>
+        </div>
+        <div id="st-mgr-ai-presets" class="st-mgr-chip-row"></div>
+        <div class="st-mgr-field">
+          <div class="st-mgr-field-head">
+            <label for="st-mgr-sl-input">止损 / 保盈价</label>
+            <span id="st-mgr-sl-est" class="st-mgr-est-val">--</span>
+          </div>
+          <div class="st-input-box st-mgr-input-box">
+            <input type="number" id="st-mgr-sl-input" min="0" step="any" placeholder="点击下方快捷位或输入价格" oninput="mgrUpdateTpSlEstimates()" />
+            <button type="button" class="st-mgr-clear-btn" onclick="mgrClearField('sl')" title="清空输入">✕</button>
+          </div>
+          <div id="st-mgr-sl-chips" class="st-mgr-chip-row"></div>
+        </div>
+        <div class="st-mgr-field">
+          <div class="st-mgr-field-head">
+            <label for="st-mgr-tp-input">止盈目标价</label>
+            <span id="st-mgr-tp-est" class="st-mgr-est-val">--</span>
+          </div>
+          <div class="st-input-box st-mgr-input-box">
+            <input type="number" id="st-mgr-tp-input" min="0" step="any" placeholder="点击下方快捷位或输入价格" oninput="mgrUpdateTpSlEstimates()" />
+            <button type="button" class="st-mgr-clear-btn" onclick="mgrClearField('tp')" title="清空输入">✕</button>
+          </div>
+          <div id="st-mgr-tp-chips" class="st-mgr-chip-row"></div>
+        </div>
+        <div class="st-amount-pills" style="grid-template-columns:repeat(3,1fr)" id="st-mgr-prot-ratios">
+          <button type="button" class="st-pill active" data-mgr-prot="100" onclick="mgrSetProtRatio(100)">100% 整仓</button>
+          <button type="button" class="st-pill" data-mgr-prot="50" onclick="mgrSetProtRatio(50)">50% 半仓</button>
+          <button type="button" class="st-pill" data-mgr-prot="30" onclick="mgrSetProtRatio(30)">30% 锁利</button>
+        </div>
+        <div id="st-mgr-msg" class="st-inline-msg" style="display:none"></div>
+        <button type="button" id="st-mgr-save-btn" class="st-submit-btn long" onclick="mgrSubmitProtection()">提交更新止盈止损</button>
+      </div>
+    </div>
+    <div id="st-open-view" class="st-open-view">
+    <div class="st-order-mode-bar" role="tablist" aria-label="下单类型">
+      <button type="button" class="st-order-mode-btn active" id="st-omode-market" onclick="simpleSetOrderType('MARKET')">市价开仓</button>
+      <button type="button" class="st-order-mode-btn" id="st-omode-limit" onclick="simpleSetOrderType('LIMIT')">📌 限价挂单</button>
+    </div>
+    <div class="st-dir-grid">
+      <button type="button" class="st-dir-btn long active" id="st-btn-long" onclick="simpleSetSide('LONG')">做多 ↗</button>
+      <button type="button" class="st-dir-btn short" id="st-btn-short" onclick="simpleSetSide('SHORT')">做空 ↘</button>
+    </div>
+    <div id="st-limit-box" class="st-limit-box" style="display:none">
+      <div class="st-step-label">
+        <label for="st-limit-price-input">限价挂单价</label>
+        <button type="button" class="st-ai-limit-btn" id="st-ai-limit-btn" onclick="simpleFetchAiLimitPrice()">✨ AI 推荐挂单价</button>
+      </div>
+      <div class="st-input-box">
+        <input type="number" id="st-limit-price-input" min="0" step="any" placeholder="点击上方由 AI 推荐" inputmode="decimal" oninput="simpleOnLimitPriceInput(this.value)" />
+        <span class="st-input-unit">USDT</span>
+      </div>
+      <div id="st-ai-limit-reason" class="st-ai-limit-reason" style="display:none"></div>
+    </div>
+    <div class="st-margin-mode-grid" role="group" aria-label="保证金模式">
+      <button type="button" class="st-margin-mode-btn active" id="st-margin-crossed" data-margin-mode="CROSSED" onclick="simpleSetMarginMode('CROSSED')">全仓模式</button>
+      <button type="button" class="st-margin-mode-btn" id="st-margin-isolated" data-margin-mode="ISOLATED" onclick="simpleSetMarginMode('ISOLATED')">逐仓模式</button>
+    </div>
+    <div class="st-step-block">
+      <div class="st-step-label">
+        <label for="st-margin-input">保证金</label>
+        <span class="st-avail-hint">可用 <strong id="st-avail-hint">--</strong> USDT</span>
+      </div>
+      <div class="st-input-box">
+        <input type="number" id="st-margin-input" min="1" step="any" value="20" inputmode="decimal" oninput="simpleOnMarginInput(this.value)" />
+        <span class="st-input-unit">USDT</span>
+      </div>
+      <div class="st-amount-pills">
+        <button type="button" class="st-pill" data-margin="10" onclick="simpleSetMargin(10)">10</button>
+        <button type="button" class="st-pill active" data-margin="20" onclick="simpleSetMargin(20)">20</button>
+        <button type="button" class="st-pill" data-margin="50" onclick="simpleSetMargin(50)">50</button>
+        <button type="button" class="st-pill" data-margin="100" onclick="simpleSetMargin(100)">100</button>
+      </div>
+    </div>
+    <div class="st-step-block">
+      <div class="st-step-label">
+        <label for="st-leverage-input">杠杆</label>
+        <span id="st-preview-safety" class="st-avail-hint"></span>
+      </div>
+      <div class="st-risk-grid" role="group" aria-label="选择杠杆">
+        <button type="button" class="st-risk-card" data-lev="1" onclick="simpleSetLeverage(1)">1×</button>
+        <button type="button" class="st-risk-card active" data-lev="3" onclick="simpleSetLeverage(3)">3×</button>
+        <button type="button" class="st-risk-card" data-lev="5" onclick="simpleSetLeverage(5)">5×</button>
+        <button type="button" class="st-risk-card" data-lev="10" onclick="simpleSetLeverage(10)">10×</button>
+        <button type="button" class="st-risk-card" data-lev="20" onclick="simpleSetLeverage(20)">20×</button>
+      </div>
+      <div class="st-lev-custom">
+        <span class="st-lev-custom-label">自定义杠杆</span>
+        <div class="st-input-box st-lev-input-box">
+          <input type="number" id="st-leverage-input" min="1" max="125" step="1" value="3" inputmode="numeric" oninput="simpleOnLeverageInput(this.value)" />
+          <span class="st-input-unit">×</span>
+        </div>
+      </div>
+    </div>
+    <div id="st-preview-card" class="st-preview-card">
+      <div class="st-preview-row"><span>止损 <strong id="st-preview-sl">未设置</strong></span><strong class="st-loss-val" id="st-preview-loss">--</strong></div>
+      <div class="st-preview-row"><span>止盈 <strong id="st-preview-tp">未设置</strong></span><strong class="st-profit-val" id="st-preview-profit">--</strong></div>
+      <details class="st-advanced-details">
+        <summary>止盈止损（选填，留空不挂单）</summary>
+        <div class="st-advanced-grid">
+          <label class="st-mini-field">止损价<input type="number" id="st-sl-input" min="0" step="any" placeholder="留空不设" oninput="simpleOnSlTpManualEdit()" /></label>
+          <label class="st-mini-field">止盈价<input type="number" id="st-tp-input" min="0" step="any" placeholder="留空不设" oninput="simpleOnSlTpManualEdit()" /></label>
+        </div>
+        <button type="button" class="st-reset-sltp-btn" onclick="simpleResetAutoLevels()">清空止盈止损</button>
+      </details>
+    </div>
+    <div id="st-inline-msg" role="status" class="st-inline-msg" style="display:none"></div>
+    <button type="button" class="st-submit-btn long" id="st-submit-btn" onclick="submitSimpleOrder()">核对市价单</button>
+    <div id="st-limit-orders-wrap" class="st-limit-orders-wrap" style="display:none">
+      <div class="st-step-label" style="margin-top:8px;">
+        <span>当前限价挂单</span>
+        <button type="button" class="st-link-btn" onclick="loadSimpleOpenLimitOrders()">刷新</button>
+      </div>
+      <div id="st-limit-orders-list" class="st-limit-orders-list"></div>
+    </div>
+    <div id="st-boundary">手动仓位 · AI 不接管</div>
+    <details class="st-scope"><summary id="st-ai-summary">实盘 AI 交易范围</summary><div id="st-ai-scope">正在读取服务器设置…</div></details>
+    </div>
+  </aside>
+  <dialog id="st-confirm" aria-labelledby="st-confirm-title">
+    <h2 id="st-confirm-title">核对市价单</h2>
+    <div id="st-confirm-lines"></div>
+    <p>实际成交可能有滑点（偏离超 1.5% 需重核），预估盈亏未计手续费。未填写止盈止损时不会自动挂保护单。确认单 30 秒有效。</p>
+    <div class="st-confirm-actions">
+      <button type="button" onclick="document.getElementById('st-confirm').close()">返回修改</button>
+      <button type="button" id="st-confirm-send" onclick="confirmSimpleOrder()">确认提交</button>
+    </div>
+  </dialog>
+
+  <dialog id="st-partial-close-dialog" class="st-pos-dialog" aria-labelledby="st-pc-title">
+    <div class="st-dlg-head">
+      <h2 id="st-pc-title">部分平仓</h2>
+      <button type="button" class="st-dlg-x" onclick="document.getElementById('st-partial-close-dialog').close()" aria-label="关闭">✕</button>
+    </div>
+    <div id="st-pc-meta" class="st-dlg-meta"></div>
+    <div class="st-step-block">
+      <div class="st-step-label"><span>平仓比例</span><span class="st-avail-hint" id="st-pc-total-hint"></span></div>
+      <div class="st-amount-pills" id="st-pc-ratios">
+        <button type="button" class="st-pill" data-pc-ratio="25" onclick="setPartialCloseRatio(25)">25%</button>
+        <button type="button" class="st-pill active" data-pc-ratio="50" onclick="setPartialCloseRatio(50)">50%</button>
+        <button type="button" class="st-pill" data-pc-ratio="75" onclick="setPartialCloseRatio(75)">75%</button>
+        <button type="button" class="st-pill" data-pc-ratio="100" onclick="setPartialCloseRatio(100)">100% 全平</button>
+      </div>
+    </div>
+    <div class="st-step-block">
+      <div class="st-step-label"><label for="st-pc-qty-input">平仓数量（可手动微调）</label></div>
+      <div class="st-input-box">
+        <input type="number" id="st-pc-qty-input" min="0" step="any" inputmode="decimal" oninput="onPartialCloseQtyInput(this.value)" />
+        <span class="st-input-unit" id="st-pc-unit">币</span>
+      </div>
+    </div>
+    <div id="st-pc-preview" class="st-preview-card"></div>
+    <div id="st-pc-msg" class="st-inline-msg" style="display:none"></div>
+    <div class="st-confirm-actions">
+      <button type="button" onclick="document.getElementById('st-partial-close-dialog').close()">取消</button>
+      <button type="button" id="st-pc-submit" class="st-dlg-danger-btn" onclick="submitSimplePartialClose()">确认市价减仓</button>
+    </div>
+  </dialog>
+
+  <dialog id="st-tpsl-dialog" class="st-pos-dialog" aria-labelledby="st-tpsl-title">
+    <div class="st-dlg-head">
+      <h2 id="st-tpsl-title">调整止盈止损</h2>
+      <button type="button" class="st-dlg-x" onclick="document.getElementById('st-tpsl-dialog').close()" aria-label="关闭">✕</button>
+    </div>
+    <div id="st-tpsl-meta" class="st-dlg-meta"></div>
+    <div id="st-tpsl-existing" class="st-dlg-existing">正在读取交易所当前委托...</div>
+    <div id="st-tpsl-ai-bar" class="st-dlg-ai-bar" style="display:none"></div>
+    <div class="st-step-block">
+      <div class="st-step-label"><span>保护数量比例</span><span class="st-avail-hint" id="st-tpsl-qty-hint"></span></div>
+      <div class="st-amount-pills" style="grid-template-columns:repeat(3,1fr)" id="st-tpsl-ratios">
+        <button type="button" class="st-pill active" data-tpsl-ratio="100" onclick="setTpSlRatio(100)">100% 整仓</button>
+        <button type="button" class="st-pill" data-tpsl-ratio="50" onclick="setTpSlRatio(50)">50% 半仓</button>
+        <button type="button" class="st-pill" data-tpsl-ratio="30" onclick="setTpSlRatio(30)">30% 锁利</button>
+      </div>
+    </div>
+    <div class="st-advanced-grid" style="margin-top:0">
+      <label class="st-mini-field">
+        <span>止损 / 保盈价（标记价触发）</span>
+        <input type="number" id="st-tpsl-sl-input" min="0" step="any" placeholder="留空不修改" oninput="updateTpSlEstimate()" />
+      </label>
+      <label class="st-mini-field">
+        <span>止盈价（标记价触发）</span>
+        <input type="number" id="st-tpsl-tp-input" min="0" step="any" placeholder="留空不修改" oninput="updateTpSlEstimate()" />
+      </label>
+    </div>
+    <div id="st-tpsl-quick-sl" class="st-mgr-chip-row"></div>
+    <div id="st-tpsl-quick-tp" class="st-mgr-chip-row"></div>
+    <div id="st-tpsl-estimate" class="st-preview-card"></div>
+    <div class="st-dlg-cancel-row">
+      <button type="button" class="st-reset-sltp-btn" style="margin-top:0" onclick="submitSimpleTpSl({cancelSl:true})">撤销现有止损</button>
+      <button type="button" class="st-reset-sltp-btn" style="margin-top:0" onclick="submitSimpleTpSl({cancelTp:true})">撤销现有止盈</button>
+    </div>
+    <div id="st-tpsl-msg" class="st-inline-msg" style="display:none"></div>
+    <div class="st-confirm-actions">
+      <button type="button" onclick="document.getElementById('st-tpsl-dialog').close()">取消</button>
+      <button type="button" id="st-tpsl-submit" class="st-dlg-primary-btn" onclick="submitSimpleTpSl()">提交更新委托</button>
+    </div>
+  </dialog>
+
+  <!-- 小白版上下拖拽分栏手柄（调节 K 线图与底部机会/持仓面板比例） -->
+  <div id="simple-v-splitter" class="simple-v-splitter" role="separator" aria-orientation="horizontal" tabindex="0" title="上下拖拽自由调整图表与底部面板高度 · 双击还原均衡比例">
+    <span class="simple-v-grip"></span>
+  </div>
+
+  <!-- 小白版左下角精简持仓、精选机会、热门榜单与市场快讯栏 -->
+  <section id="simple-bottom-bar" class="simple-bottom-bar" aria-label="我的持仓与市场信息中心">
+    <div class="simple-bottom-head">
+      <div class="simple-bottom-tabs">
+        <button type="button" class="simple-btab active" data-simple-tab="positions" onclick="switchSimpleBottomTab('positions')">持仓 (<span id="simple-pos-count">0</span>)</button>
+        <button type="button" class="simple-btab" data-simple-tab="opportunities" onclick="switchSimpleBottomTab('opportunities')">机会</button>
+        <button type="button" class="simple-btab" data-simple-tab="rankings" onclick="switchSimpleBottomTab('rankings')">热门榜</button>
+        <button type="button" class="simple-btab" data-simple-tab="news" onclick="switchSimpleBottomTab('news')">快讯</button>
+      </div>
+      <div class="simple-bottom-actions">
+        <div class="simple-layout-pills" role="group" aria-label="布局比例切换">
+          <button type="button" class="simple-layout-chip" data-simple-layout="focus" onclick="setSimpleLayoutPreset('focus')" title="收起底部内容，专注大屏看图">看图</button>
+          <button type="button" class="simple-layout-chip active" data-simple-layout="balanced" onclick="setSimpleLayoutPreset('balanced')" title="均衡比例：图表与底部卡片兼顾">均衡</button>
+          <button type="button" class="simple-layout-chip" data-simple-layout="split" onclick="setSimpleLayoutPreset('split')" title="图表与底部面板对半平分">对半</button>
+          <button type="button" class="simple-layout-chip" data-simple-layout="expand" onclick="setSimpleLayoutPreset('expand')" title="放大底部机会/持仓面板至大屏">放大面板</button>
+        </div>
+        <button type="button" class="simple-opp-refresh" id="simple-opp-refresh-btn" style="display:none" onclick="refreshCurrentSimpleBottomTab()">🔄 刷新</button>
+      </div>
+    </div>
+    <div id="simple-pos-toolbar" class="simple-pos-toolbar">
+      <div class="simple-pos-filters" role="group" aria-label="持仓筛选">
+        <button type="button" class="simple-rank-chip active" data-pos-filter="all" onclick="setSimplePosFilter('all')">全部</button>
+        <button type="button" class="simple-rank-chip" data-pos-filter="profit" onclick="setSimplePosFilter('profit')">浮盈</button>
+        <button type="button" class="simple-rank-chip" data-pos-filter="loss" onclick="setSimplePosFilter('loss')">浮亏</button>
+        <button type="button" class="simple-rank-chip" data-pos-filter="unprotected" onclick="setSimplePosFilter('unprotected')">未设保护</button>
+      </div>
+      <div class="simple-pos-tools-right">
+        <select id="simple-pos-sort" class="simple-pos-sort" onchange="setSimplePosSort(this.value)" aria-label="持仓排序">
+          <option value="pnl_desc">按盈亏从高到低</option>
+          <option value="pnl_asc">按盈亏从低到高</option>
+          <option value="pct_desc">按涨跌幅排序</option>
+          <option value="notional_desc">按仓位金额排序</option>
+        </select>
+        <button type="button" class="simple-opp-refresh" onclick="refreshAllPositionProtections(true)" title="立即从币安同步所有持仓的止盈止损挂单状态">🔄 同步保护单</button>
+      </div>
+    </div>
+    <div id="simple-pos-pane" class="simple-bottom-pane">
+      <div class="simple-empty-box">暂无持仓。先在右侧用「模拟练手」试下第一单吧！</div>
+    </div>
+    <div id="simple-opp-pane" class="simple-bottom-pane" hidden style="display:none">
+      <div class="simple-empty-box">点击上方「🔥 精选机会」扫描当前最稳健的入场方向...</div>
+    </div>
+    <div id="simple-rank-pane" class="simple-bottom-pane simple-rank-pane" hidden style="display:none">
+      <div class="simple-empty-box">点击上方「🏆 热门榜单」查看 24 小时涨跌与成交热度排行...</div>
+    </div>
+    <div id="simple-news-pane" class="simple-bottom-pane simple-news-pane" hidden style="display:none">
+      <div class="simple-empty-box">点击上方「📰 市场快讯」查看最新消息面情绪与行情要闻...</div>
+    </div>
+  </section>
 
   <!-- Resizer: Bottom Panel Splitter -->
   <div class="splitter-row" id="splitter-bottom" title="上下拖拽调整底部面板高度 · 双击快速折叠/展开日志面板">
@@ -518,6 +972,57 @@
   </div>
 </div>
 
+<section id="workspace-brief" class="v3-workspace-shell" aria-label="市场简报工作台">
+  <header class="mb-head">
+    <div>
+      <h1>市场简报</h1>
+      <p id="mb-stamp">北京时间 · 每 5 分钟更新</p>
+    </div>
+    <div class="mb-actions">
+      <button type="button" id="mb-mail" aria-expanded="false" aria-controls="mb-delivery">Gmail 推送</button>
+      <button type="button" id="mb-refresh">刷新简报</button>
+      <button type="button" class="mb-primary" onclick="switchWorkspace('terminal')">返回看盘 →</button>
+    </div>
+  </header>
+  <div id="mb-delivery" class="mb-surface" hidden>
+    <strong>Gmail 邮件推送</strong>
+    <p>每天 09:00（北京时间）发送一封简报。每小时收盘后检查新确认，同一标的同方向 6 小时内不重复提醒。</p>
+    <p id="mb-mail-status" role="status"></p>
+    <p>推送由服务器独立运行，关闭网页也会执行。首次设置请参照项目 docs/MARKET_BRIEF.md，应用专用密码只放在服务器上。</p>
+  </div>
+  <p id="mb-notice" role="status">正在汇总近 24 小时要闻和已收盘的 1 小时行情…</p>
+  <div id="mb-summary" hidden></div>
+  <div class="mb-surface" id="mb-tape" hidden></div>
+  <div class="mb-layout">
+    <div class="mb-watch">
+      <div class="mb-section-title">
+        <h2>反转观察</h2>
+        <label><input id="mb-confirmed" type="checkbox"> 只看放量确认</label>
+      </div>
+      <div class="mb-sides">
+        <section class="mb-surface mb-long">
+          <h3>低位企稳 <span>观察做多</span><b id="mb-longs-count">–</b></h3>
+          <div id="mb-longs"></div>
+        </section>
+        <section class="mb-surface mb-short">
+          <h3>高位承压 <span>观察做空</span><b id="mb-shorts-count">–</b></h3>
+          <div id="mb-shorts"></div>
+        </section>
+      </div>
+      <details class="mb-rules">
+        <summary>筛选与失效规则 · 仅观察，不自动下单</summary>
+        <p>从 24h 成交额至少 2,000 万 USDT 的合约中，兼顾自选、成交额、涨幅与跌幅，最多检查 24 个标的，每侧展示最多 4 个。仅使用最近 72 根连续且已收盘的 1h K 线计算形态。</p>
+        <p>最近 3 根触及区间下沿或上沿的 20%，并出现 RSI 极值、长影线或反转结构时进入观察。低位看多需小时线收在前两根最高价之上，高位看空反之；量比至少 1.2 倍，现价仍须越过确认位。量比基准为此前 20 小时均量。</p>
+        <p>跌破近期低点或突破近期高点，原观察逻辑失效。确认只表示规则满足，并非已找到市场顶底。新闻按标题关联，不用于下单。</p>
+      </details>
+    </div>
+    <aside class="mb-feed">
+      <div class="mb-section-title"><h2>24h 要闻</h2><span id="mb-sources"></span></div>
+      <div id="mb-news" class="mb-surface"></div>
+    </aside>
+  </div>
+</section>
+
 <!-- Workspace 1: 📡 选币雷达 -->
 <section id="workspace-radar" class="v3-workspace-shell" aria-label="选币雷达工作区">
   <div id="v3-regime-banner" class="v3-regime-banner">
@@ -539,6 +1044,18 @@
       </label>
       <button type="button" class="v3-btn primary sm" onclick="loadV3Radar(true)">🔄 刷新雷达</button>
     </div>
+  </div>
+  <div class="v3-radar-toolbar v3-setup-toolbar" style="margin-top:-6px;">
+    <div class="v3-filter-group" id="v3-setup-filter-group">
+      <span class="v3-muted" style="font-size:11px;margin-right:4px;">机会赛道:</span>
+      <button type="button" class="v3-filter-chip v3-setup-chip active" onclick="setV3RadarSetup('all', this)">全部机会</button>
+      <button type="button" class="v3-filter-chip v3-setup-chip" onclick="setV3RadarSetup('TREND_PULLBACK', this)">🎯 趋势回踩</button>
+      <button type="button" class="v3-filter-chip v3-setup-chip" onclick="setV3RadarSetup('OVEREXTENDED_SHORT', this)">🔻 高位滞涨空</button>
+      <button type="button" class="v3-filter-chip v3-setup-chip" onclick="setV3RadarSetup('SQUEEZE_BREAKOUT', this)">🚀 压缩突破</button>
+      <button type="button" class="v3-filter-chip v3-setup-chip" onclick="setV3RadarSetup('RS_LEADER', this)">⚡ 领涨龙头</button>
+      <button type="button" class="v3-filter-chip v3-setup-chip" onclick="setV3RadarSetup('STRUCTURE_REVERSAL', this)">🔄 结构反转</button>
+    </div>
+    <span class="v3-muted" id="v3-radar-summary-hint" style="font-size:11px;">四赛道独立检测 · 主打趋势回踩接力</span>
   </div>
   <div id="v3-radar-grid" class="v3-radar-grid">
     <div class="v3-card v3-muted" style="grid-column:1/-1;text-align:center;padding:32px;">正在初始化选币雷达...</div>
@@ -611,6 +1128,156 @@
       <div id="v3-calc-result" class="v3-muted">输入入场价与止损价后，自动计算 1R 保本位、1.5R/2.5R 目标与强平安全倍数。</div>
     </div>
   </div>
+
+  <!-- 三模式协同控制 + 人工待确认队列 -->
+  <div class="v3-hybrid-grid">
+    <div class="v3-card" id="v3-hybrid-control-card">
+      <div class="v3-card-head">
+        <h2 class="v3-card-title">🎛️ AI + 规则 + 人工三模式协同矩阵</h2>
+        <span id="v3-hybrid-mode-status" class="v3-muted">按动作场景实时热切换 · 止损强制规则兜底</span>
+      </div>
+      <div class="v3-mode-list">
+        <div class="v3-mode-row" data-action="open">
+          <div>
+            <div class="v3-mode-label">新开仓信号 (Open)</div>
+            <div class="v3-muted">极端妖币 (ATR≥5.5%) 自动升级人工</div>
+          </div>
+          <div class="v3-mode-group">
+            <button type="button" class="v3-mode-btn" data-action="open" data-mode="rule_auto" onclick="setHybridActionMode('open','rule_auto')">⚡ 规则自动</button>
+            <button type="button" class="v3-mode-btn active" data-action="open" data-mode="ai_gate" onclick="setHybridActionMode('open','ai_gate')">🧠 AI审核</button>
+            <button type="button" class="v3-mode-btn" data-action="open" data-mode="human_confirm" onclick="setHybridActionMode('open','human_confirm')">🙋 人工确认</button>
+          </div>
+        </div>
+        <div class="v3-mode-row" data-action="scale_in">
+          <div>
+            <div class="v3-mode-label">顺势/回踩加仓 (Scale-In)</div>
+            <div class="v3-muted">铁律：仅浮盈且锁保本后才解锁加仓</div>
+          </div>
+          <div class="v3-mode-group">
+            <button type="button" class="v3-mode-btn" data-action="scale_in" data-mode="rule_auto" onclick="setHybridActionMode('scale_in','rule_auto')">⚡ 规则自动</button>
+            <button type="button" class="v3-mode-btn" data-action="scale_in" data-mode="ai_gate" onclick="setHybridActionMode('scale_in','ai_gate')">🧠 AI审核</button>
+            <button type="button" class="v3-mode-btn active" data-action="scale_in" data-mode="human_confirm" onclick="setHybridActionMode('scale_in','human_confirm')">🙋 人工确认</button>
+          </div>
+        </div>
+        <div class="v3-mode-row" data-action="scale_out">
+          <div>
+            <div class="v3-mode-label">分批止盈/预警减仓 (Scale-Out)</div>
+            <div class="v3-muted">高危出货雷达命中时自动加速落袋</div>
+          </div>
+          <div class="v3-mode-group">
+            <button type="button" class="v3-mode-btn active" data-action="scale_out" data-mode="rule_auto" onclick="setHybridActionMode('scale_out','rule_auto')">⚡ 规则自动</button>
+            <button type="button" class="v3-mode-btn" data-action="scale_out" data-mode="ai_gate" onclick="setHybridActionMode('scale_out','ai_gate')">🧠 AI审核</button>
+            <button type="button" class="v3-mode-btn" data-action="scale_out" data-mode="human_confirm" onclick="setHybridActionMode('scale_out','human_confirm')">🙋 人工确认</button>
+          </div>
+        </div>
+        <div class="v3-mode-row locked" data-action="risk_guard">
+          <div>
+            <div class="v3-mode-label">硬止损 / 保本 / 日损熔断</div>
+            <div class="v3-muted">永不绕过的安全底线，毫秒级执行</div>
+          </div>
+          <span class="v3-pill bull">🔒 强制规则兜底</span>
+        </div>
+      </div>
+      <div class="v3-vol-legend">
+        <span>🌡️ 波动率分层：常规(&lt;2.5%) 首仓40%/5x</span>
+        <span>· 高波(2.5~5.5%) 首仓30%/3x</span>
+        <span>· 极端(≥5.5%) 首仓20%/2x+升人工</span>
+      </div>
+    </div>
+
+    <div class="v3-card" id="v3-approvals-panel">
+      <div class="v3-card-head">
+        <h2 class="v3-card-title">🙋 人工待确认队列 <span class="v3-pill info" id="v3-approvals-badge">0 待审</span></h2>
+        <button type="button" class="v3-btn sm" onclick="loadV3HybridControl()">🔄 刷新队列</button>
+      </div>
+      <div id="v3-approvals-feedback" class="v3-muted" style="margin-bottom:8px;">超出 1.5% 价差将自动触发防追高作废，批准后仍须经过硬风控门禁。</div>
+      <div id="v3-approvals-list" class="v3-approvals-list">
+        <div class="v3-muted" style="padding:20px;text-align:center;">暂无待人工确认的开仓或加仓请求。</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主力出货与链上异动雷达 -->
+  <div class="v3-card" id="v3-distribution-radar-card">
+    <div class="v3-card-head">
+      <h2 class="v3-card-title">🚨 主力出货与链上异动雷达</h2>
+      <span class="v3-muted">综合放量滞涨、OI 背离、大户/散户劈叉、主动卖盘与链上充币异动（0~100分）</span>
+    </div>
+    <div id="v3-distribution-radar-list" class="v3-radar-list">
+      <div class="v3-muted" style="padding:14px;text-align:center;">等待信号或持仓扫描后展示各标的筹码健康度。</div>
+    </div>
+    <div class="v3-onchain-form">
+      <input id="v3-onchain-symbol" type="text" placeholder="标的如 PEPEUSDT" value="PEPEUSDT">
+      <select id="v3-onchain-type">
+        <option value="exchange_inflow">大额转入交易所</option>
+        <option value="token_unlock">代币大额解锁</option>
+        <option value="mm_deposit">做市商充币砸盘预警</option>
+      </select>
+      <select id="v3-onchain-severity">
+        <option value="high">高危 (+35分)</option>
+        <option value="medium">中危 (+25分)</option>
+        <option value="low">轻度 (+15分)</option>
+      </select>
+      <input id="v3-onchain-summary" type="text" placeholder="异动摘要（例如：Arkham 监测做市商向币安转入 500 万枚）">
+      <button type="button" class="v3-btn sm primary" onclick="submitOnchainAlert()">📡 录入链上异动</button>
+    </div>
+  </div>
+
+  <!-- 低频全自动异动巡检与邮箱定时推送 -->
+  <div class="v3-card" id="v3-email-digest-card">
+    <div class="v3-card-head">
+      <h2 class="v3-card-title">📧 低频全自动异动巡检与邮箱推送</h2>
+      <span id="v3-email-digest-status" class="v3-muted">每天定时扫一次链上+合约微观异动，汇总发送至您的邮箱</span>
+    </div>
+    <div class="v3-form-grid v3-email-grid">
+      <div class="v3-field">
+        <label>启用邮件定时推送</label>
+        <select id="v3-email-enabled">
+          <option value="false">暂不发送（仅终端内巡检）</option>
+          <option value="true">开启定时发送邮件</option>
+        </select>
+      </div>
+      <div class="v3-field">
+        <label>SMTP 服务器与端口</label>
+        <div style="display:flex;gap:6px;">
+          <input id="v3-email-host" type="text" placeholder="smtp.qq.com" value="smtp.qq.com" style="flex:1;">
+          <input id="v3-email-port" type="number" placeholder="465" value="465" style="width:76px;">
+        </div>
+      </div>
+      <div class="v3-field">
+        <label>发件人邮箱</label>
+        <input id="v3-email-username" type="email" placeholder="your_name@qq.com">
+      </div>
+      <div class="v3-field">
+        <label>邮箱授权码（非登录密码）</label>
+        <input id="v3-email-password" type="password" placeholder="留空或 *** 表示保留已填授权码">
+      </div>
+      <div class="v3-field">
+        <label>收件邮箱（多个用逗号隔开）</label>
+        <input id="v3-email-to" type="text" placeholder="默认同发件邮箱">
+      </div>
+      <div class="v3-field">
+        <label>每天推送时间点（HH:MM 逗号分隔）</label>
+        <input id="v3-digest-times" type="text" value="09:00,15:00,21:00" placeholder="09:00,15:00,21:00">
+      </div>
+      <div class="v3-field">
+        <label>公开链上监控频道 (TG)</label>
+        <input id="v3-digest-channels" type="text" value="lookonchain,EmberCN" placeholder="lookonchain,EmberCN">
+      </div>
+      <div class="v3-field">
+        <label>持仓突发高危出货额外紧急通知</label>
+        <select id="v3-digest-urgent">
+          <option value="true">开启（4小时内同币不重复）</option>
+          <option value="false">关闭（仅按每日固定点发送）</option>
+        </select>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+      <button type="button" class="v3-btn sm primary" onclick="saveEmailDigestConfig()">💾 保存邮箱与巡检设置</button>
+      <button type="button" class="v3-btn sm" onclick="sendTestDigestEmail()">✉️ 发一封测试邮件</button>
+      <button type="button" class="v3-btn sm" onclick="runAnomalyDigestNow()">📡 立即执行一次全量巡检并推送</button>
+    </div>
+  </div>
 </section>
 
 <!-- Workspace 4: ✍️ 内容运营 -->
@@ -673,6 +1340,261 @@
     </div>
   </div>
 </section>
+
+<!-- Workspace 5: 🧪 模拟实盘与运行模式中心 -->
+<section id="workspace-simulation" class="v3-workspace-shell" aria-label="模拟实盘与交易模式中心">
+  <div class="v3-sim-hero">
+    <div>
+      <div class="v3-hero-kicker">TRADING EXECUTION MODE &amp; PAPER LAB</div>
+      <h1 class="v3-hero-title">模拟实盘与交易分级控制中心</h1>
+      <p class="v3-muted">将「只读观察、模拟练手、小微试单、全额实盘」彻底分离，清晰掌控资金安全边界，不再拥挤在顶栏下拉框中。</p>
+    </div>
+    <div class="v3-sim-status-box">
+      <div class="v3-sim-status-row">
+        <span class="v3-muted">当前运行模式</span>
+        <span class="v3-pill info" id="sim-ws-current-mode-pill">只读预览 (READONLY)</span>
+      </div>
+      <div class="v3-sim-status-row">
+        <span class="v3-muted">账户余额 / 浮盈</span>
+        <strong class="font-mono" id="sim-ws-balance">-- / --</strong>
+      </div>
+    </div>
+  </div>
+
+  <div class="v3-card">
+    <div class="v3-card-head">
+      <h2 class="v3-card-title">🎛️ 选择交易分级模式（点击卡片安全切换）</h2>
+      <span class="v3-muted">模拟盘使用实时盘口行情仿真撮合，零真金白银损耗</span>
+    </div>
+    <div class="v3-sim-modes-grid" id="sim-modes-grid">
+      <button type="button" class="v3-sim-mode-card" data-sim-mode="READONLY" onclick="selectTradingMode('READONLY')">
+        <div class="v3-sim-card-top">
+          <span class="v3-sim-icon">👁️</span>
+          <span class="v3-pill muted">零交易权限</span>
+        </div>
+        <strong class="v3-sim-card-name">只读预览 (READONLY)</strong>
+        <p class="v3-sim-card-desc">仅接收行情、AI 研判与雷达扫描信号，完全锁定开平仓与自动下单通道。</p>
+        <span class="v3-sim-card-state">点击切换</span>
+      </button>
+
+      <button type="button" class="v3-sim-mode-card" data-sim-mode="SHADOW" onclick="selectTradingMode('SHADOW')">
+        <div class="v3-sim-card-top">
+          <span class="v3-sim-icon">👤</span>
+          <span class="v3-pill info">影子信号记录</span>
+        </div>
+        <strong class="v3-sim-card-name">影子观察 (SHADOW)</strong>
+        <p class="v3-sim-card-desc">后台完整演练策略触发与风控打分，生成影子账本但不向交易所发单。</p>
+        <span class="v3-sim-card-state">点击切换</span>
+      </button>
+
+      <button type="button" class="v3-sim-mode-card" data-sim-mode="PAPER" onclick="selectTradingMode('PAPER')">
+        <div class="v3-sim-card-top">
+          <span class="v3-sim-icon">📝</span>
+          <span class="v3-pill bull">推荐练手 · 零风险</span>
+        </div>
+        <strong class="v3-sim-card-name">模拟实盘 (PAPER)</strong>
+        <p class="v3-sim-card-desc">实时币安盘口仿真撮合，支持手动闪电下单、止盈止损、模拟爆仓与持仓核算。</p>
+        <span class="v3-sim-card-state">点击切换</span>
+      </button>
+
+      <button type="button" class="v3-sim-mode-card" data-sim-mode="MICRO_LIVE" onclick="selectTradingMode('MICRO_LIVE')">
+        <div class="v3-sim-card-top">
+          <span class="v3-sim-icon">⚡</span>
+          <span class="v3-pill warn">小额实盘试运行</span>
+        </div>
+        <strong class="v3-sim-card-name">小微实盘 (MICRO_LIVE)</strong>
+        <p class="v3-sim-card-desc">开启真实交易所资金试单，受严格小微仓位与硬止损熔断保护约束。</p>
+        <span class="v3-sim-card-state">点击切换</span>
+      </button>
+
+      <button type="button" class="v3-sim-mode-card" data-sim-mode="LIVE" onclick="selectTradingMode('LIVE')">
+        <div class="v3-sim-card-top">
+          <span class="v3-sim-icon">🔥</span>
+          <span class="v3-pill bear">真实资金全额</span>
+        </div>
+        <strong class="v3-sim-card-name">全额实盘 (LIVE)</strong>
+        <p class="v3-sim-card-desc">严格按预设策略参数、仓位规模与 Jev 风控门禁执行全额实盘交易。</p>
+        <span class="v3-sim-card-state">点击切换</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="v3-risk-grid">
+    <div class="v3-card">
+      <div class="v3-card-head">
+        <h2 class="v3-card-title">📊 模拟 / 实盘近期成交与运行统计</h2>
+        <button type="button" class="v3-btn sm" onclick="loadSimulationWorkspace()">🔄 刷新数据</button>
+      </div>
+      <div class="v3-kpi-row" style="margin-bottom:14px;">
+        <div class="v3-kpi-box"><div class="v3-kpi-label">当前状态</div><div class="v3-kpi-val" id="sim-kpi-state">--</div></div>
+        <div class="v3-kpi-box"><div class="v3-kpi-label">自动交易</div><div class="v3-kpi-val" id="sim-kpi-auto">--</div></div>
+        <div class="v3-kpi-box"><div class="v3-kpi-label">今日成交数</div><div class="v3-kpi-val" id="sim-kpi-trades">0</div></div>
+        <div class="v3-kpi-box"><div class="v3-kpi-label">今日净盈亏</div><div class="v3-kpi-val" id="sim-kpi-pnl">0.00 U</div></div>
+      </div>
+      <div id="sim-recent-trades-box" class="v3-sim-recent-list">
+        <div class="v3-muted" style="padding:18px;text-align:center;">正在加载近期成交与模拟执行状态...</div>
+      </div>
+    </div>
+
+    <div class="v3-card">
+      <div class="v3-card-head">
+        <h2 class="v3-card-title">🚀 模拟验证与实盘前检查清单</h2>
+      </div>
+      <div class="v3-sim-checklist">
+        <div class="v3-sim-check-item">
+          <div>
+            <strong>1. 前往看盘下单界面验证流程</strong>
+            <div class="v3-muted">切换至「模拟实盘 (PAPER)」后，可在看盘界面测试闪电开单与移动止损。</div>
+          </div>
+          <button type="button" class="v3-btn sm primary" onclick="switchWorkspace('terminal')">去模拟下单 →</button>
+        </div>
+        <div class="v3-sim-check-item">
+          <div>
+            <strong>2. 配置组合止损热力与 R 风险上限</strong>
+            <div class="v3-muted">确认单笔最大亏损预算与人工待审批策略。</div>
+          </div>
+          <button type="button" class="v3-btn sm" onclick="switchWorkspace('risk')">打开仓位风控 →</button>
+        </div>
+        <div class="v3-sim-check-item">
+          <div>
+            <strong>3. 历史行情回测与策略参数自进化</strong>
+            <div class="v3-muted">使用 70% 样本内寻优与 30% 样本外验证策略胜率。</div>
+          </div>
+          <button type="button" class="v3-btn sm" onclick="switchWorkspace('reports', 'evolution')">去策略回测 →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Workspace 6: 📑 复盘与研报独立工作台 -->
+<section id="workspace-reports" class="v3-workspace-shell" aria-label="复盘与研报独立工作台">
+  <div class="v3-reports-topbar">
+    <div>
+      <div class="v3-hero-kicker">REVIEW, RESEARCH &amp; OBSIDIAN VAULT</div>
+      <h1 class="v3-hero-title">复盘与研报中心</h1>
+    </div>
+    <div class="v3-reports-subtabs" role="tablist" aria-label="复盘研报子页面">
+      <button type="button" class="v3-subtab active" data-rep-sub="daily" onclick="switchReportsSubtab('daily')">📊 今日战报与流水</button>
+      <button type="button" class="v3-subtab" data-rep-sub="habits" onclick="switchReportsSubtab('habits')">🧠 交易习惯与知识库</button>
+      <button type="button" class="v3-subtab" data-rep-sub="evolution" onclick="switchReportsSubtab('evolution')">🧪 策略回测与自进化</button>
+    </div>
+  </div>
+
+  <!-- 子页面 1: 今日战报与流水 -->
+  <div id="v3-rep-pane-daily" class="v3-rep-pane active">
+    <div class="v3-card">
+      <div class="v3-card-head">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2 class="v3-card-title">📊 每日交易复盘战报</h2>
+          <span class="v3-pill info" id="rep-date-pill">--</span>
+          <span class="v3-muted" id="rep-sync-pill">等待加载...</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="v3-btn sm primary" onclick="loadReportsWorkspace(true)">🔄 强制同步并刷新</button>
+          <button type="button" class="v3-btn sm" onclick="window.open('/api/export_trades_html','_blank')">🌐 交互式 HTML 图表</button>
+          <button type="button" class="v3-btn sm" onclick="window.open('/api/export_trades_md','_blank')">📝 导出 Markdown</button>
+          <button type="button" class="v3-btn sm success" onclick="syncCurrentTradesToObsidian()">📓 归档至 Obsidian</button>
+          <button type="button" class="v3-btn sm" onclick="generateBlog()">✍️ 生成复盘长文</button>
+        </div>
+      </div>
+
+      <div class="v3-kpi-row" style="margin-bottom:16px;">
+        <div class="v3-kpi-box"><div class="v3-kpi-label">今日净盈亏</div><div class="v3-kpi-val" id="rep-kpi-netpnl">--</div></div>
+        <div class="v3-kpi-box"><div class="v3-kpi-label">平仓综合胜率</div><div class="v3-kpi-val" id="rep-kpi-winrate">--%</div></div>
+        <div class="v3-kpi-box"><div class="v3-kpi-label">机器人策略归因</div><div class="v3-kpi-val" id="rep-kpi-bot">--</div></div>
+        <div class="v3-kpi-box"><div class="v3-kpi-label">外部手动归因</div><div class="v3-kpi-val" id="rep-kpi-ext">--</div></div>
+      </div>
+
+      <div class="v3-reports-daily-grid">
+        <div class="v3-rep-panel">
+          <div class="v3-rep-panel-head">
+            <strong>📋 今日成交与平仓明细</strong>
+            <span class="v3-muted" id="rep-records-count">0 条记录</span>
+          </div>
+          <div class="v3-rep-table-wrap">
+            <table class="v3-rep-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>类型</th>
+                  <th>标的</th>
+                  <th>方向</th>
+                  <th>数量</th>
+                  <th>说明 / 原因</th>
+                </tr>
+              </thead>
+              <tbody id="rep-records-tbody">
+                <tr><td colspan="6" style="text-align:center;padding:24px;color:var(--text-2);">正在拉取今日交易复盘数据...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="v3-rep-panel">
+          <div class="v3-rep-panel-head">
+            <strong>🤖 AI 复盘总结与纪律研判</strong>
+            <span class="v3-muted">自动诊断盈亏结构</span>
+          </div>
+          <pre id="rep-ai-summary" class="v3-rep-summary-pre">正在生成今日 AI 交易总结...</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 子页面 2: 交易习惯与知识库 -->
+  <div id="v3-rep-pane-habits" class="v3-rep-pane" style="display:none;">
+    <div class="v3-risk-grid">
+      <div class="v3-card">
+        <div class="v3-card-head">
+          <h2 class="v3-card-title">🧠 行为金融学五维交易习惯诊断</h2>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="v3-btn sm primary" onclick="loadReportsHabitsPane()">🔄 刷新诊断</button>
+            <button type="button" class="v3-btn sm" onclick="openObsidianHub('habits')">打开雷达图与配置</button>
+          </div>
+        </div>
+        <div id="rep-habits-summary" class="v3-rep-habits-box">
+          <div class="v3-muted" style="padding:20px;text-align:center;">正在加载交易习惯评估...</div>
+        </div>
+      </div>
+
+      <div class="v3-card">
+        <div class="v3-card-head">
+          <h2 class="v3-card-title">📓 Obsidian 策略知识库矩阵</h2>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="v3-btn sm" onclick="compileObsidianVault()">⚡ 自维护编译</button>
+            <button type="button" class="v3-btn sm" onclick="openObsidianHub('strategies')">管理知识库</button>
+          </div>
+        </div>
+        <div id="rep-strategies-summary" class="v3-rep-habits-box">
+          <div class="v3-muted" style="padding:20px;text-align:center;">正在扫描 Obsidian 策略知识库...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 子页面 3: 策略回测与自进化 -->
+  <div id="v3-rep-pane-evolution" class="v3-rep-pane" style="display:none;">
+    <div class="v3-card">
+      <div class="v3-card-head">
+        <div>
+          <h2 class="v3-card-title">🧪 备选量化策略历史模拟与 AI 自进化工作台</h2>
+          <div class="v3-muted" style="margin-top:4px;">70% 历史样本内参数寻优 + 30% 样本外防过拟合检验，支持一键打开完整对比曲线与热加载至实盘。</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="v3-btn primary" onclick="openObsidianHub('evolution')">🚀 启动策略回测与自进化工作台</button>
+          <button type="button" class="v3-btn" onclick="loadReportsEvolutionCandidates()">🔄 刷新候选策略库</button>
+        </div>
+      </div>
+      <div id="rep-evo-candidates-grid" class="v3-radar-grid" style="margin-top:8px;">
+        <div class="v3-muted" style="grid-column:1/-1;padding:24px;text-align:center;">正在加载备选量化策略矩阵...</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+  </div><!-- /.v3-app-viewport -->
+</div><!-- /.v3-app-shell -->
 
 
 <!-- Obsidian Knowledge Hub Modal -->
@@ -962,14 +1884,14 @@
 </div>
 
 <!-- Quick Order Ticket Modal -->
-<div id="quick-order-overlay" class="quick-order-overlay" style="display:none" onclick="if(event.target===this)closeQuickOrderModal()">
+<div id="quick-order-overlay" class="quick-order-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="qo-title-text" onclick="if(event.target===this)closeQuickOrderModal()">
   <div class="quick-order-modal">
     <div class="qo-head">
       <div class="qo-head-title">
         <strong id="qo-title-text">⚡ 闪电精准开仓</strong>
-        <span class="qo-head-sub" id="qo-head-sub">自定义杠杆倍数 · 保证金规模 · 智能风险测算</span>
+        <span class="qo-head-sub" id="qo-head-sub">全仓/逐仓 · 自定义杠杆与保证金 · 可选止盈止损</span>
       </div>
-      <button class="qo-close-btn" onclick="closeQuickOrderModal()" title="关闭">✕</button>
+      <button type="button" class="qo-close-btn" onclick="closeQuickOrderModal()" title="关闭" aria-label="关闭弹窗">✕</button>
     </div>
 
     <div class="qo-body">
@@ -980,52 +1902,56 @@
           <span class="qo-price" id="qo-price">--</span>
           <span class="qo-change" id="qo-change"></span>
         </div>
-        <div style="display:flex;align-items:center;gap:6px">
+        <div class="qo-target-badges">
           <span class="qo-strategy-tag" id="qo-score-tag">策略评分 --</span>
         </div>
       </div>
 
-      <!-- Direction Switch -->
+      <!-- Direction + Margin Mode -->
       <div class="qo-field-group">
         <div class="qo-label-row">
-          <span class="qo-label">开仓方向 Direction</span>
-          <span class="qo-sub-hint" id="qo-side-hint">根据策略多因子判定</span>
+          <span class="qo-label">开仓方向 & 保证金模式</span>
+          <span class="qo-sub-hint" id="qo-side-hint">默认全仓</span>
         </div>
         <div class="qo-direction-switch">
-          <button type="button" class="qo-dir-btn long active" id="qo-btn-long" onclick="setQuickOrderSide('LONG')">🟢 做多 (LONG)</button>
-          <button type="button" class="qo-dir-btn short" id="qo-btn-short" onclick="setQuickOrderSide('SHORT')">🔴 做空 (SHORT)</button>
+          <button type="button" class="qo-dir-btn long active" id="qo-btn-long" onclick="setQuickOrderSide('LONG')">做多 ↗</button>
+          <button type="button" class="qo-dir-btn short" id="qo-btn-short" onclick="setQuickOrderSide('SHORT')">做空 ↘</button>
+        </div>
+        <div class="qo-margin-mode-switch" role="group" aria-label="保证金模式">
+          <button type="button" class="qo-mm-btn active" id="qo-mm-crossed" data-qo-mm="CROSSED" onclick="setQuickOrderMarginMode('CROSSED')">全仓模式</button>
+          <button type="button" class="qo-mm-btn" id="qo-mm-isolated" data-qo-mm="ISOLATED" onclick="setQuickOrderMarginMode('ISOLATED')">逐仓模式</button>
         </div>
       </div>
 
       <!-- Leverage Adjustment -->
       <div class="qo-field-group">
         <div class="qo-label-row">
-          <span class="qo-label">杠杆倍数 Leverage</span>
-          <span class="qo-sub-hint">合约最高 <span id="qo-max-lev">50</span>x</span>
+          <span class="qo-label">杠杆倍数</span>
+          <span class="qo-sub-hint">合约最高 <strong id="qo-max-lev">50</strong>×</span>
         </div>
         <div class="qo-pills">
-          <button type="button" class="qo-pill qo-lev-pill" data-lev="2" onclick="setQuickOrderLeverage(2)">2x</button>
-          <button type="button" class="qo-pill qo-lev-pill" data-lev="3" onclick="setQuickOrderLeverage(3)">3x</button>
-          <button type="button" class="qo-pill qo-lev-pill active" data-lev="5" onclick="setQuickOrderLeverage(5)">5x</button>
-          <button type="button" class="qo-pill qo-lev-pill" data-lev="10" onclick="setQuickOrderLeverage(10)">10x</button>
-          <button type="button" class="qo-pill qo-lev-pill" data-lev="20" onclick="setQuickOrderLeverage(20)">20x</button>
+          <button type="button" class="qo-pill qo-lev-pill" data-lev="2" onclick="setQuickOrderLeverage(2)">2×</button>
+          <button type="button" class="qo-pill qo-lev-pill" data-lev="3" onclick="setQuickOrderLeverage(3)">3×</button>
+          <button type="button" class="qo-pill qo-lev-pill active" data-lev="5" onclick="setQuickOrderLeverage(5)">5×</button>
+          <button type="button" class="qo-pill qo-lev-pill" data-lev="10" onclick="setQuickOrderLeverage(10)">10×</button>
+          <button type="button" class="qo-pill qo-lev-pill" data-lev="20" onclick="setQuickOrderLeverage(20)">20×</button>
         </div>
         <div class="qo-slider-row">
           <input type="range" id="qo-lev-slider" min="1" max="50" step="1" value="5" oninput="onQuickOrderLevSlider(this.value)" />
           <div class="qo-input-with-unit">
             <input type="number" id="qo-lev-input" min="1" max="125" step="1" value="5" oninput="onQuickOrderLevInput(this.value)" />
-            <span class="unit">x</span>
+            <span class="unit">×</span>
           </div>
         </div>
 
-        <!-- 强平风险与安全缓冲条 (Liquidation Impact Gauge) -->
+        <!-- 强平风险与安全缓冲条 -->
         <div class="qo-liq-gauge-wrap" id="qo-liq-gauge-wrap">
           <div class="qo-liq-gauge-header">
-            <span style="color:var(--text-2);display:inline-flex;align-items:center;gap:4px">
-              <span>🛡️ 预估强平价与缓冲:</span>
-              <strong id="qo-est-liq-price" style="color:var(--text-0)">--</strong>
+            <span class="qo-liq-label">
+              <span>🛡️ 预估强平价:</span>
+              <strong id="qo-est-liq-price">--</strong>
             </span>
-            <span id="qo-liq-buffer-text" style="font-weight:700;color:var(--green)">--</span>
+            <span id="qo-liq-buffer-text" class="qo-liq-status">--</span>
           </div>
           <div class="qo-liq-bar-bg">
             <div id="qo-liq-bar-fill" class="qo-liq-bar-fill" style="width:80%;background:var(--green)"></div>
@@ -1036,57 +1962,77 @@
       <!-- Margin / Position Sizing -->
       <div class="qo-field-group">
         <div class="qo-label-row">
-          <span class="qo-label">投入保证金 Margin</span>
-          <div style="display:inline-flex;gap:4px;align-items:center;">
-            <button type="button" id="qo-mode-margin" class="qo-pill active" style="padding:2px 8px;font-size:10px;" onclick="setQuickOrderSizingMode('margin')">按保证金</button>
-            <button type="button" id="qo-mode-risk" class="qo-pill" style="padding:2px 8px;font-size:10px;" onclick="setQuickOrderSizingMode('risk')">按R风险定仓</button>
+          <span class="qo-label">投入保证金</span>
+          <div class="qo-mode-tabs">
+            <button type="button" id="qo-mode-margin" class="qo-mode-tab active" onclick="setQuickOrderSizingMode('margin')">按保证金</button>
+            <button type="button" id="qo-mode-risk" class="qo-mode-tab" onclick="setQuickOrderSizingMode('risk')">按R风险定仓</button>
           </div>
         </div>
-        <div class="qo-pills" id="qo-risk-pills-row" style="display:none;margin-bottom:4px;">
-          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(0.5)">0.5% R</button>
-          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(1.0)">1.0% R</button>
-          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(1.5)">1.5% R</button>
-          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(2.0)">2.0% R</button>
-          <span class="qo-sub-hint" style="margin-left:auto;">可用: <span id="qo-user-balance">--</span> U</span>
+        <div class="qo-pills" id="qo-risk-pills-row" style="display:none;">
+          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(1.0)">1% R</button>
+          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(2.0)">2% R</button>
+          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(3.0)">3% R</button>
+          <button type="button" class="qo-pill" onclick="applyQuickOrderRiskPct(5.0)">5% R</button>
+          <span class="qo-sub-hint qo-balance-hint">可用 <strong id="qo-user-balance">--</strong> U</span>
         </div>
         <div class="qo-pills">
-          <button type="button" class="qo-pill qo-margin-pill" data-margin="10" onclick="setQuickOrderMargin(10)">10U</button>
-          <button type="button" class="qo-pill qo-margin-pill active" data-margin="20" onclick="setQuickOrderMargin(20)">20U</button>
-          <button type="button" class="qo-pill qo-margin-pill" data-margin="50" onclick="setQuickOrderMargin(50)">50U</button>
-          <button type="button" class="qo-pill qo-margin-pill" data-margin="100" onclick="setQuickOrderMargin(100)">100U</button>
-          <button type="button" class="qo-pill qo-margin-pill" data-margin="200" onclick="setQuickOrderMargin(200)">200U</button>
+          <button type="button" class="qo-pill qo-margin-pill" data-margin="10" onclick="setQuickOrderMargin(10)">10 U</button>
+          <button type="button" class="qo-pill qo-margin-pill active" data-margin="20" onclick="setQuickOrderMargin(20)">20 U</button>
+          <button type="button" class="qo-pill qo-margin-pill" data-margin="50" onclick="setQuickOrderMargin(50)">50 U</button>
+          <button type="button" class="qo-pill qo-margin-pill" data-margin="100" onclick="setQuickOrderMargin(100)">100 U</button>
+          <button type="button" class="qo-pill qo-margin-pill" data-margin="200" onclick="setQuickOrderMargin(200)">200 U</button>
         </div>
-        <div class="qo-input-with-unit full" style="margin-top:2px">
+        <div class="qo-input-with-unit full">
           <input type="number" id="qo-margin-input" min="1" step="any" value="20" placeholder="自定义保证金金额" oninput="onQuickOrderMarginInput(this.value)" />
           <span class="unit">USDT</span>
         </div>
       </div>
 
-      <!-- Realtime Calculation & SL/TP -->
+      <!-- Realtime Calculation & Optional SL/TP -->
       <div class="qo-calc-card">
-        <div class="qo-calc-row">
-          <span>名义价值 (Notional)</span>
-          <strong id="qo-calc-notional">-- USDT</strong>
+        <div class="qo-calc-summary-grid">
+          <div class="qo-calc-metric">
+            <span>名义价值</span>
+            <strong id="qo-calc-notional">-- USDT</strong>
+          </div>
+          <div class="qo-calc-metric">
+            <span>预估开仓量</span>
+            <strong id="qo-calc-qty">--</strong>
+          </div>
+          <div class="qo-calc-metric">
+            <span>盈亏比</span>
+            <span id="qo-rr-ratio" class="qo-rr-ratio-badge">--</span>
+          </div>
         </div>
-        <div class="qo-calc-row">
-          <span>预估开仓量 (Qty)</span>
-          <strong id="qo-calc-qty">--</strong>
+
+        <div class="qo-sltp-head">
+          <span>止盈止损（选填，留空不挂保护单）</span>
+          <button type="button" class="qo-clear-sltp-btn" onclick="clearQuickOrderSlTp()">清空不设</button>
         </div>
-        <div class="qo-calc-row qo-protect-row">
-          <span>止损价 (SL)</span>
-          <input type="number" id="qo-sl-input" step="any" style="width:115px;text-align:right;background:var(--bg-0);border:1px solid var(--border);border-radius:4px;color:var(--red);font-weight:700;padding:2px 6px;font-size:11px" oninput="onQuickOrderSlTpChange()" placeholder="选填 自动带入" />
+        <div class="qo-sltp-grid">
+          <label class="qo-sltp-field">
+            <span class="qo-sltp-label">止损价 (SL)</span>
+            <input type="number" id="qo-sl-input" class="qo-sltp-input sl" step="any" oninput="onQuickOrderSlTpChange()" placeholder="留空不设止损" />
+            <div class="qo-mini-chips">
+              <button type="button" onclick="qoQuickPct('sl', 5)">-5%</button>
+              <button type="button" onclick="qoQuickPct('sl', 8)">-8%</button>
+              <button type="button" onclick="qoQuickPct('sl', 12)">-12%</button>
+            </div>
+          </label>
+          <label class="qo-sltp-field">
+            <span class="qo-sltp-label">止盈价 (TP)</span>
+            <input type="number" id="qo-tp-input" class="qo-sltp-input tp" step="any" oninput="onQuickOrderSlTpChange()" placeholder="留空不设止盈" />
+            <div class="qo-mini-chips">
+              <button type="button" onclick="qoQuickPct('tp', 8)">+8%</button>
+              <button type="button" onclick="qoQuickPct('tp', 15)">+15%</button>
+              <button type="button" onclick="qoQuickPct('tp', 25)">+25%</button>
+            </div>
+          </label>
         </div>
-        <div class="qo-calc-row qo-protect-row">
-          <span>止盈价 (TP)</span>
-          <input type="number" id="qo-tp-input" step="any" style="width:115px;text-align:right;background:var(--bg-0);border:1px solid var(--border);border-radius:4px;color:var(--green);font-weight:700;padding:2px 6px;font-size:11px" oninput="onQuickOrderSlTpChange()" placeholder="选填 自动带入" />
-        </div>
-        <div class="qo-calc-row">
-          <span>预计止损风险 (Est. Loss)</span>
-          <span id="qo-calc-risk" style="color:var(--red);font-weight:600">--</span>
-        </div>
-        <div class="qo-calc-row">
-          <span>盈亏比测算 (Risk/Reward)</span>
-          <span id="qo-rr-ratio" class="qo-rr-ratio-badge">--</span>
+
+        <div class="qo-calc-row qo-risk-row">
+          <span>预计止损风险</span>
+          <span id="qo-calc-risk" class="qo-risk-val">--</span>
         </div>
       </div>
 
@@ -1122,13 +2068,13 @@
 
     <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:18px">
       <button type="button" onclick="executeEmergencyKill('cancel_and_flatten')" style="background:linear-gradient(135deg,#dc2626,#991b1b);border:1px solid #ef4444;color:#fff;padding:12px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;gap:4px">
-        <span>💥 彻底清仓避险: 撤销所有挂单 + 市价全平全部持仓</span>
-        <small style="font-size:10px;opacity:0.85;font-weight:400">并发取消限价单与Algo条件单，同时以市价紧急平掉全部开仓持仓</small>
+        <span>停止自动交易并尝试平掉 AI 仓</span>
+        <small style="font-size:12px;opacity:0.9;font-weight:400">仅处理本次运行中可核实的 AI 仓。手动仓、未知来源仓位及挂单保留，请另行核对交易所。</small>
       </button>
 
       <button type="button" onclick="executeEmergencyKill('cancel_only')" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.4);color:#fca5a5;padding:12px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;gap:4px">
-        <span>🛑 仅撤单停机: 撤销所有挂单 + 保持现有持仓 + 锁死开仓</span>
-        <small style="font-size:10px;opacity:0.85;font-weight:400">撤销全部未成交挂单，现有持仓保留，彻底禁止新开仓</small>
+        <span>只停自动交易并锁定新开仓</span>
+        <small style="font-size:12px;opacity:0.9;font-weight:400">保留已有持仓与交易所挂单，挂单仍可能成交。</small>
       </button>
     </div>
 
@@ -1200,12 +2146,57 @@
   </div>
 </div>
 
-  <script defer src="/static/js/01-core-i18n-theme.js"></script>
-  <script defer src="/static/js/02-chart-and-indicators.js"></script>
-  <script defer src="/static/js/03-ws-orders-diagnostics.js"></script>
-  <script defer src="/static/js/04-blog-and-settings.js"></script>
-  <script defer src="/static/js/05-obsidian-and-runtime.js"></script>
-  <script defer src="/static/js/06-command-palette.js"></script>
-  <script defer src="/static/js/07-v3-workspace.js"></script>
+<!-- 小白版 3 步新手引导弹窗 -->
+<div id="simple-onboarding-overlay" class="simple-onboarding-overlay" style="display:none" onclick="if(event.target===this)closeSimpleOnboarding(true)" role="dialog" aria-modal="true" aria-label="3步快速上手指南">
+  <div class="simple-onboarding-dialog">
+    <div class="simple-ob-head">
+      <div>
+        <span class="simple-ob-badge">手动市价单</span>
+        <h3>三步核对一笔交易</h3>
+      </div>
+      <button type="button" class="simple-ob-close" onclick="closeSimpleOnboarding(true)" aria-label="关闭引导">✕</button>
+    </div>
+    <div class="simple-ob-steps">
+      <div class="simple-ob-step">
+        <div class="simple-ob-num">1</div>
+        <div>
+          <strong>选合约，确认交易模式</strong>
+          <p>输入 BTC 等币种，或从市场简报打开小时图。先核对顶部是模拟还是实盘。</p>
+        </div>
+      </div>
+      <div class="simple-ob-step">
+        <div class="simple-ob-num">2</div>
+        <div>
+          <strong>选做多或做空，填保证金</strong>
+          <p>检查杠杆、名义金额与止盈止损。预估盈亏未含手续费和滑点，止损价不保证成交价。</p>
+        </div>
+      </div>
+      <div class="simple-ob-step">
+        <div class="simple-ob-num">3</div>
+        <div>
+          <strong>先核对，再决定是否提交</strong>
+          <p>确认单 30 秒有效。模拟模式只记录回执。实盘提交后请核对成交和保护单；手动仓由你管理。</p>
+        </div>
+      </div>
+    </div>
+    <div class="simple-ob-actions">
+      <button type="button" class="simple-ob-secondary" onclick="closeSimpleOnboarding(true)">先看看行情</button>
+      <button type="button" class="simple-ob-primary" onclick="startPaperModeFromOnboarding()">🧪 用模拟练手开始体验</button>
+    </div>
+  </div>
+</div>
+
+<!-- 小白版轻提示 Toast 容器 -->
+<div id="simple-toast-container" class="simple-toast-container" aria-live="polite"></div>
+
+  <script defer src="/static/js/01-core-i18n-theme.js?v=20261228a"></script>
+  <script defer src="/static/js/02-chart-and-indicators.js?v=20261228a"></script>
+  <script defer src="/static/js/03-ws-orders-diagnostics.js?v=20261224r8"></script>
+  <script defer src="/static/js/04-blog-and-settings.js?v=20261224r8"></script>
+  <script defer src="/static/js/05-obsidian-and-runtime.js?v=20261223a"></script>
+  <script defer src="/static/js/06-command-palette.js?v=20261212g"></script>
+  <script defer src="/static/js/07-v3-workspace.js?v=20261228a"></script>
+  <script defer src="/static/js/08-simple-mode.js?v=20261228a"></script>
+  <script defer src="/static/js/09-market-brief.js?v=20261223a"></script>
 </body>
 </html>

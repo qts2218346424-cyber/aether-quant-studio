@@ -17,20 +17,20 @@ class RiskManager:
     def __init__(self, cfg: dict | None = None):
         cfg = cfg or {}
         # 基础参数
-        self.position_size_pct = float(cfg.get("position_size_pct", 10.0))
-        self.stop_loss_pct = float(cfg.get("stop_loss_pct", 2.0))
-        self.take_profit_pct = float(cfg.get("take_profit_pct", 4.0))
-        self.max_daily_loss_pct = float(cfg.get("max_daily_loss_pct", 10.0))
-        self.max_positions = int(cfg.get("max_positions", 4))
+        self.position_size_pct = float(cfg.get("position_size_pct", 15.0))
+        self.stop_loss_pct = float(cfg.get("stop_loss_pct", 2.5))
+        self.take_profit_pct = float(cfg.get("take_profit_pct", 5.0))
+        self.max_daily_loss_pct = float(cfg.get("max_daily_loss_pct", 12.0))
+        self.max_positions = int(cfg.get("max_positions", 6))
 
         # 增强硬风控参数
-        self.max_single_risk_pct = float(cfg.get("max_single_risk_pct", 3.0))  # 单笔最大允许风险占本金比
-        self.max_position_notional_multiple = float(cfg.get("max_position_notional_multiple", 6.0))
-        self.max_total_notional_multiple = float(cfg.get("max_total_notional_multiple", 8.0))
-        self.max_leverage_limit = int(cfg.get("max_leverage_limit", 20))  # 系统绝对杠杆硬顶
-        self.max_data_staleness_seconds = float(cfg.get("max_data_staleness_seconds", 25.0))  # 行情最大允许延迟
-        self.max_portfolio_heat_pct = float(cfg.get("max_portfolio_heat_pct", 4.0))
-        self.max_same_direction_positions = int(cfg.get("max_same_direction_positions", 2))
+        self.max_single_risk_pct = float(cfg.get("max_single_risk_pct", 5.0))  # 单笔最大允许风险占本金比
+        self.max_position_notional_multiple = float(cfg.get("max_position_notional_multiple", 12.0))
+        self.max_total_notional_multiple = float(cfg.get("max_total_notional_multiple", 20.0))
+        self.max_leverage_limit = int(cfg.get("max_leverage_limit", 25))  # 系统绝对杠杆硬顶
+        self.max_data_staleness_seconds = float(cfg.get("max_data_staleness_seconds", 45.0))  # 行情最大允许延迟
+        self.max_portfolio_heat_pct = float(cfg.get("max_portfolio_heat_pct", 10.0))
+        self.max_same_direction_positions = int(cfg.get("max_same_direction_positions", 4))
         self.risk_preset = str(cfg.get("risk_preset", "balanced"))
 
         # 每日亏损追踪

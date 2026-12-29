@@ -14,6 +14,7 @@ from config import load_config, save_config
 from openai_image_client import openai_image_client
 from risk_manager import RiskManager
 from src.api.context import get_trader
+from src.core.position_boundary import boundary, PositionBoundary
 from src.integrations.env_detector import detect_full_environment
 from src.integrations.obsidian_bridge import obsidian_bridge
 from strategy import StrategyEngine
@@ -38,6 +39,14 @@ async def get_config():
     cfg["binance_api_configured"] = not is_placeholder
     cfg["api_key"] = raw_key[:8] + "***" if len(raw_key) > 8 and not is_placeholder else "***"
     cfg["api_secret"] = "***"
+    account = cfg.get("account")
+    if isinstance(account, dict):
+        for name in ("api_key", "api_secret"):
+            if name in account:
+                account[name] = "***"
+    email = (cfg.get("notifications") or {}).get("email")
+    if isinstance(email, dict) and email.get("password"):
+        email["password"] = "***"
     for provider in cfg.get("ai_committee", {}).get("providers", []):
         provider["api_key_configured"] = bool(
             provider.get("api_key") or os.getenv(provider.get("api_key_env", ""))
@@ -64,10 +73,11 @@ async def update_config(data: dict):
     """更新配置(不覆盖api_key/secret除非明确提供)"""
     t = get_trader()
     cfg = load_config()
+    previous_account = tuple(cfg.get(k) for k in ("api_key", "api_secret", "base_url"))
 
     def merge_dict(current: dict, incoming: dict):
         for key, value in incoming.items():
-            if key in ("api_key", "api_secret") and (not value or "***" in str(value)):
+            if key in ("api_key", "api_secret", "password") and (not value or "***" in str(value)):
                 continue
             if isinstance(value, dict) and isinstance(current.get(key), dict):
                 merge_dict(current[key], value)
@@ -123,6 +133,18 @@ async def update_config(data: dict):
         account_node["ws_url"] = cfg["ws_url"]
         binance_creds_updated = True
 
+    if binance_creds_updated and previous_account != tuple(cfg.get(k) for k in ("api_key", "api_secret", "base_url")):
+        if boundary(t).active:
+            return {"ok": False, "error": "订单处理中，暂不切换账户"}
+        t.auto_trade = False
+        t.position_boundary = PositionBoundary()
+        t.tp_state.clear()
+        t.grid_state.clear()
+        t.client.hedge_mode = None
+        t.client._leverage_caps = {}
+        t._last_positions = []
+        t.positions_cache = {}
+        t.position_symbols = []
     save_config(cfg)
     t.cfg = cfg
     openai_image_client.config_or_path = cfg

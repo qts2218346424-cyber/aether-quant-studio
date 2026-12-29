@@ -13,9 +13,31 @@ from obsidian_bridge import obsidian_bridge
 from src.api.context import get_trader
 from src.paths import DATA_DIR
 from trade_journal import journal
+from src.core.position_boundary import boundary, live
+from src.core import manual_ticket
 
 logger = logging.getLogger("app.trading")
 router = APIRouter(tags=["trading"])
+
+
+@router.post("/api/manual/preview")
+async def preview_manual_ticket(request: manual_ticket.ManualTicket):
+    try:
+        return await manual_ticket.preview(get_trader(), request)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception:
+        return {"ok": False, "error": "行情、余额或交易规则暂不可用，尚未提交订单"}
+
+
+@router.post("/api/manual/confirm")
+async def confirm_manual_ticket(request: manual_ticket.Confirmation):
+    try:
+        return await manual_ticket.confirm(get_trader(), request.ticket)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception:
+        return {"ok": False, "error": "成交状态待核实，请先查看交易所订单，勿重复提交"}
 
 
 @router.get("/api/rank_preview")
@@ -28,7 +50,7 @@ async def rank_preview(symbol: str, max_price: float = None, leverage: int = Non
 
 @router.post("/api/rank_one_click")
 async def rank_one_click(data: dict = None):
-    """榜单一键下单(支持自定义杠杆、仓位保证金、方向、止损止盈)"""
+    """榜单一键下单(支持自定义杠杆、保证金、全仓/逐仓、方向、可选止损止盈)"""
     data = data or {}
     return await get_trader().rank_one_click_open(
         data.get("symbol", ""),
@@ -38,6 +60,8 @@ async def rank_one_click(data: dict = None):
         side=data.get("side"),
         sl=data.get("sl"),
         tp=data.get("tp"),
+        margin_mode=data.get("margin_mode"),
+        optional_protection=bool(data.get("optional_protection", False)),
     )
 
 
@@ -55,6 +79,47 @@ async def chart_limit_order(data: dict):
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
     except (RuntimeError, asyncio.TimeoutError) as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+
+
+@router.get("/api/limit/recommend")
+async def limit_recommend(symbol: str, side: str = None, interval: str = None):
+    """基于 2H+ 波段结构推荐限价挂单价及止盈止损。"""
+    res = await get_trader().recommend_limit_entry(symbol, side=side, interval=interval)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+@router.post("/api/limit/order")
+async def limit_order_submit(data: dict = None):
+    """一键提交带保证金/杠杆换算及成交自动挂整仓保护的 GTC 限价单。"""
+    payload = data or {}
+    res = await get_trader().place_smart_limit_order(
+        symbol=payload.get("symbol", ""),
+        side=payload.get("side", ""),
+        limit_price=payload.get("limit_price") or payload.get("price") or 0,
+        margin=payload.get("margin") or 0,
+        leverage=payload.get("leverage") or 1,
+        margin_mode=payload.get("margin_mode") or "CROSSED",
+        sl=payload.get("sl"),
+        tp=payload.get("tp"),
+    )
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+@router.get("/api/limit/open_orders")
+async def limit_open_orders(symbol: str = None):
+    """查询当前交易所未成交的限价挂单。"""
+    return await get_trader().list_open_limit_orders(symbol=symbol)
+
+
+@router.post("/api/limit/cancel")
+async def limit_order_cancel(data: dict = None):
+    """撤销指定未成交限价挂单。"""
+    payload = data or {}
+    res = await get_trader().cancel_limit_order(
+        symbol=payload.get("symbol", ""),
+        order_id=payload.get("order_id") or "",
+    )
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
 
 @router.get("/api/signals")
@@ -251,15 +316,55 @@ async def export_trades_md(date: str = None):
 
 @router.post("/api/close")
 async def close_position(data: dict):
-    """平仓 {symbol}"""
-    return await get_trader().close_position(data["symbol"])
+    """平仓/部分平仓 {symbol, side?, ratio?, qty?}"""
+    return await get_trader().close_position(
+        data["symbol"],
+        side=data.get("side"),
+        ratio=data.get("ratio"),
+        qty=data.get("qty"),
+    )
+
+
+@router.get("/api/positions/protections")
+async def get_all_position_protections(force: bool = False):
+    """一次性批量查询所有活跃持仓的当前止盈/止损挂单状态"""
+    return await get_trader().get_all_position_protections(force=force)
+
+
+@router.get("/api/position/protection")
+async def get_position_protection(symbol: str, side: str = None):
+    """查询指定持仓的当前止盈/止损委托与 AI 建议价位"""
+    return await get_trader().get_position_protection(symbol, side=side)
+
+
+@router.post("/api/position/protection")
+async def update_position_protection(data: dict):
+    """设置、调整或撤销指定持仓的交易所止盈止损条件单"""
+    data = data or {}
+    return await get_trader().update_position_protection(
+        symbol=data.get("symbol", ""),
+        side=data.get("side"),
+        sl=data.get("sl"),
+        tp=data.get("tp"),
+        qty=data.get("qty"),
+        ratio=data.get("ratio"),
+        cancel_sl=bool(data.get("cancel_sl", False)),
+        cancel_tp=bool(data.get("cancel_tp", False)),
+    )
 
 
 @router.post("/api/auto_trade")
 async def toggle_auto(data: dict):
     """开关自动交易 {enabled: bool}"""
     t = get_trader()
-    t.auto_trade = data.get("enabled", not t.auto_trade)
+    enabled = data.get("enabled", not t.auto_trade)
+    if not isinstance(enabled, bool):
+        return {"auto_trade": t.auto_trade, "error": "开关值应为布尔值"}
+    if enabled and live(t) and not boundary(t).allowed:
+        return {"auto_trade": False, "error": "尚未划分 AI 专属合约。请在交易服务中设置 AETHER_AI_SYMBOLS；默认所有实盘合约均受保护。"}
+    if enabled and (t.trading_mode == "READONLY" or t.risk.emergency_stopped):
+        return {"auto_trade": False, "error": "只读或急停状态下不可开启自动交易"}
+    t.auto_trade = enabled
     return {"auto_trade": t.auto_trade}
 
 
@@ -268,3 +373,110 @@ async def switch_trading_mode(data: dict):
     """切换交易分级模式: READONLY / SHADOW / PAPER / MICRO_LIVE / LIVE"""
     mode = str(data.get("mode", "")).upper()
     return get_trader().set_trading_mode(mode)
+
+
+@router.get("/api/approvals")
+async def list_approvals(limit: int = 20):
+    """获取人工待确认队列与近期审批历史"""
+    q = get_trader()._get_approval_queue()
+    return {
+        "pending": q.list_pending(),
+        "recent": q.list_recent(limit=limit),
+    }
+
+
+@router.post("/api/approvals/{approval_id}/approve")
+async def approve_pending_action(approval_id: str, data: dict = None):
+    """人工批准待确认操作（支持 0.5/0.75/1.0 比例或自定义保证金）"""
+    payload = data or {}
+    size_ratio = float(payload.get("size_ratio", 1.0) or 1.0)
+    custom_margin = payload.get("custom_margin_u")
+    result = await get_trader().approve_pending_action(
+        approval_id,
+        size_ratio=size_ratio,
+        custom_margin_u=float(custom_margin) if custom_margin is not None else None,
+    )
+    status_code = 200 if result.get("ok") else 400
+    return JSONResponse(result, status_code=status_code)
+
+
+@router.post("/api/approvals/{approval_id}/reject")
+async def reject_pending_action(approval_id: str, data: dict = None):
+    """人工拒绝待确认操作，可选设置标的冷却时间"""
+    payload = data or {}
+    reason = str(payload.get("reason") or "人工拒绝")
+    cooldown_sec = int(payload.get("cooldown_sec", 0) or 0)
+    result = get_trader().reject_pending_action(
+        approval_id,
+        reason=reason,
+        cooldown_sec=cooldown_sec,
+    )
+    status_code = 200 if result.get("ok") else 400
+    return JSONResponse(result, status_code=status_code)
+
+
+@router.get("/api/hybrid_control/config")
+async def get_hybrid_control_config():
+    """读取当前 AI + 规则 + 人工三模式混合控制配置"""
+    return get_trader().get_hybrid_control_config()
+
+
+@router.post("/api/hybrid_control/config")
+async def update_hybrid_control_config(data: dict = None):
+    """热更新混合控制配置（支持按场景切换规则/AI/人工模式）"""
+    updated = get_trader().update_hybrid_control_config(data or {})
+    return {"ok": True, "hybrid_control": updated}
+
+
+@router.get("/api/distribution_radar")
+async def get_distribution_radar():
+    """获取主力出货雷达最新评分报告与链上异动列表"""
+    t = get_trader()
+    return {
+        "reports": dict(getattr(t, "latest_distribution_reports", {})),
+        "onchain_alerts": dict(getattr(t, "onchain_alerts", {})),
+    }
+
+
+@router.post("/api/distribution_radar/onchain_alert")
+async def inject_onchain_alert(data: dict = None):
+    """注入链上大额转入/解锁告警并立即重算主力出货风险分"""
+    payload = data or {}
+    symbol = str(payload.get("symbol") or "").strip().upper()
+    if not symbol:
+        return JSONResponse({"ok": False, "error": "缺少 symbol 参数"}, status_code=422)
+    return get_trader().inject_onchain_alert(symbol, payload)
+
+
+@router.get("/api/notifications/config")
+async def get_notification_config():
+    """读取定时巡检与邮箱通知配置（密码已脱敏）"""
+    t = get_trader()
+    return {
+        "notifications": t.get_notification_config(masked=True),
+        "last_digest": getattr(t, "_last_digest_report", None),
+    }
+
+
+@router.post("/api/notifications/config")
+async def update_notification_config(data: dict = None):
+    """热更新定时巡检与邮箱推送配置"""
+    updated = get_trader().update_notification_config(data or {})
+    return {"ok": True, "notifications": updated}
+
+
+@router.post("/api/notifications/test_email")
+async def send_test_notification_email():
+    """发送一封测试邮件以验证 SMTP 配置与授权码"""
+    res = await get_trader().send_test_notification_email()
+    status_code = 200 if res.get("ok") else 400
+    return JSONResponse(res, status_code=status_code)
+
+
+@router.post("/api/anomaly_digest/run")
+async def run_anomaly_digest_now(data: dict = None):
+    """手动立即执行一次全自动链上+主力雷达巡检并可选发送邮箱简报"""
+    payload = data or {}
+    send_email = bool(payload.get("send_email", True))
+    reason = str(payload.get("reason") or "手动触发全量巡检")
+    return await get_trader().run_anomaly_digest_now(send_email=send_email, reason=reason)

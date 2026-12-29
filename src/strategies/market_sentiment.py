@@ -221,6 +221,38 @@ class MarketSentiment:
             return "持仓量温和减少"
         return "持仓量平稳"
 
+    # ===== 主动买卖比 (Taker Buy/Sell Volume Ratio) =====
+    async def get_taker_buy_sell_ratio(self, symbol: str) -> dict:
+        try:
+            url = f"{self.base_url}/futures/data/takerlongshortRatio?symbol={symbol}&period=15m&limit=12"
+            data = await self._get_json(url)
+            if data:
+                latest = data[-1]
+                ratio = float(latest.get("buySellRatio", 1.0) or 1.0)
+                buy_vol = float(latest.get("buyVol", 0.0) or 0.0)
+                sell_vol = float(latest.get("sellVol", 0.0) or 0.0)
+                interp = (
+                    "主动买盘占优" if ratio >= 1.15
+                    else "主动卖盘压制" if ratio <= 0.85
+                    else "主动买卖均衡"
+                )
+                return {
+                    "buy_sell_ratio": round(ratio, 3),
+                    "buy_vol": round(buy_vol, 2),
+                    "sell_vol": round(sell_vol, 2),
+                    "interpretation": interp,
+                    "available": True,
+                }
+        except Exception as e:
+            print(f"[Sentiment] 主动买卖比失败: {e}")
+        return {
+            "buy_sell_ratio": 1.0,
+            "buy_vol": 0.0,
+            "sell_vol": 0.0,
+            "interpretation": "",
+            "available": False,
+        }
+
     # ===== 衍生品聚合 =====
     async def get_derivatives(self, symbol: str = "BTCUSDT", force: bool = False) -> dict:
         now = time.time()
@@ -231,11 +263,12 @@ class MarketSentiment:
         ):
             return self.derivatives_cache[symbol]
 
-        ls, top_account, top_position, oi = await asyncio.gather(
+        ls, top_account, top_position, oi, taker_ratio = await asyncio.gather(
             self.get_long_short_ratio(symbol),
             self.get_top_trader_account_ratio(symbol),
             self.get_top_trader_ratio(symbol),
             self.get_open_interest(symbol),
+            self.get_taker_buy_sell_ratio(symbol),
             return_exceptions=True,
         )
         result = {
@@ -254,6 +287,10 @@ class MarketSentiment:
             "open_interest": oi if isinstance(oi, dict) else {
                 "value_usd": 0, "change_1h_pct": 0, "change_4h_pct": 0,
                 "change_24h_pct": 0, "interpretation": "", "available": False,
+            },
+            "taker_ratio": taker_ratio if isinstance(taker_ratio, dict) else {
+                "buy_sell_ratio": 1.0, "buy_vol": 0.0, "sell_vol": 0.0,
+                "interpretation": "", "available": False,
             },
         }
         self.derivatives_cache[symbol] = result

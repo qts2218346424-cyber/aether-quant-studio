@@ -22,17 +22,37 @@ def test_v3_workspace_static_assets_served():
 def test_v3_four_workspaces_and_risk_presets_present():
     html = load_frontend_bundle_text()
     for token in (
+        'id="v3-sidebar-rail"',
         'id="v3-workspace-nav"',
         'data-workspace="radar"',
         'data-workspace="terminal"',
         'data-workspace="risk"',
+        'data-workspace="simulation"',
+        'data-workspace="reports"',
         'data-workspace="content"',
         'id="workspace-radar"',
         'id="workspace-terminal"',
         'id="workspace-risk"',
+        'id="workspace-simulation"',
+        'id="workspace-reports"',
         'id="workspace-content"',
         'id="v3-preset-cards"',
         'id="qo-mode-risk"',
         'id="v3-tracker-list"',
+        'function positionFloatingPopover',
+        'function loadSimulationWorkspace',
+        'function loadReportsWorkspace',
+        'function switchReportsSubtab',
     ):
         assert token in html, f"Missing v3 UI token: {token}"
+
+
+def test_v3_header_does_not_clip_popovers_and_uses_fixed_portals():
+    client = TestClient(main_app.app)
+    ws_css = client.get("/static/css/07-v3-workspace.css").text
+    assert "overflow: visible !important;" in ws_css
+    assert ".v3-sidebar-rail" in ws_css
+
+    modal_css = client.get("/static/css/04-modals-and-obsidian.css").text
+    assert "position: fixed;" in modal_css
+    assert "max-height: calc(100vh - 24px);" in modal_css

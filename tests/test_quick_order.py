@@ -181,3 +181,95 @@ class QuickOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('toggleMetricStripCollapse', html)
         self.assertIn('triggerAllChartsResize', html)
 
+    async def test_live_rank_one_click_open_custom_margin_not_rejected_by_buffer(self):
+        from decimal import Decimal
+        from binance_client import BinanceFuturesClient
+
+        trader = Trader()
+        trader.trading_mode = 'LIVE'
+        trader.live_trading_enabled = True
+        trader.paper_trading = False
+        trader.client = BinanceFuturesClient(trader.cfg)
+        trader.client.live_trading_enabled = True
+        trader.client.paper_trading = False
+        trader.client._request = AsyncMock(side_effect=AssertionError('offline'))
+        trader.client.get_account = AsyncMock(return_value={
+            'totalWalletBalance': '100.0',
+            'availableBalance': '80.0',
+        })
+        trader.client.get_positions = AsyncMock(return_value=[])
+        trader.client.clamp_leverage = AsyncMock(return_value=(10, 20))
+        trader.client._quantity_rule = AsyncMock(
+            return_value=(Decimal('1'), Decimal('1'), Decimal('1000000'), Decimal('5'))
+        )
+        trader.client._price_tick = AsyncMock(return_value=Decimal('0.00001'))
+        trader.client._position_side = AsyncMock(return_value=None)
+        trader._prepare_new_position = AsyncMock(return_value=(10, 20))
+        trader.client.market_open_long = AsyncMock(return_value={
+            'orderId': 9988,
+            'status': 'FILLED',
+            'executedQty': '9569',
+            'avgPrice': '0.04038',
+            '_local_execution': {'requested_qty': 9569, 'normalized_qty': 9569},
+        })
+        trader._place_protective_orders = AsyncMock(return_value=True)
+
+        with patch.object(trader, '_one_click_analysis', new=AsyncMock(return_value={
+            'signal': -1,
+            'score': -25,
+            'reason': 'manual test',
+            'indicators': {'price': 0.04038, 'atr': 0.001},
+            'factors': [],
+        })), patch('trader.journal.record_open'):
+            preview = await trader.rank_order_preview('AGTUSDT', leverage=10, margin=38.64, side='LONG')
+            self.assertTrue(preview['ok'], preview)
+            self.assertEqual(preview['qty'], 9569.0)
+            self.assertLessEqual(preview['notional'] / preview['leverage'], 38.64)
+            self.assertEqual(preview['available_balance'], 80.0)
+            self.assertEqual(preview['min_notional'], 5.0)
+            self.assertEqual(preview['step_size'], '1')
+            self.assertEqual(preview['tick_size'], '0.00001')
+
+            res = await trader.rank_one_click_open(
+                'AGTUSDT', leverage=10, margin=38.64, side='LONG',
+                margin_mode='CROSSED', optional_protection=True,
+            )
+            self.assertNotIn('error', res, res)
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['qty'], 9569.0)
+            self.assertEqual(res['margin_mode'], 'CROSSED')
+            trader.client.market_open_long.assert_awaited_once_with('AGTUSDT', 9569.0)
+
+    async def test_rank_order_preview_below_min_notional_reports_exact_requirement(self):
+        from decimal import Decimal
+        from binance_client import BinanceFuturesClient
+
+        trader = Trader()
+        trader.client = BinanceFuturesClient(trader.cfg)
+        trader.client.get_account = AsyncMock(return_value={'totalWalletBalance': '50.0', 'availableBalance': '50.0'})
+        trader.client.clamp_leverage = AsyncMock(return_value=(2, 20))
+        trader.client._quantity_rule = AsyncMock(
+            return_value=(Decimal('0.1'), Decimal('0.1'), Decimal('10000'), Decimal('20'))
+        )
+        trader.client._price_tick = AsyncMock(return_value=Decimal('0.01'))
+
+        with patch.object(trader, '_one_click_analysis', new=AsyncMock(return_value={
+            'signal': 1, 'score': 50, 'indicators': {'price': 10.0, 'atr': 0.2}, 'factors': [],
+        })):
+            preview = await trader.rank_order_preview('SOLUSDT', leverage=2, margin=5.0, side='LONG')
+            self.assertIn('error', preview)
+            self.assertIn('20.00 USDT', preview['error'])
+            self.assertIn('10.00 USDT', preview['error'])
+
+    def test_frontend_cache_control_headers(self):
+        client = TestClient(main_app.app)
+        idx = client.get('/')
+        self.assertEqual(idx.status_code, 200)
+        self.assertIn('no-store', idx.headers.get('cache-control', ''))
+        self.assertIn('no-cache', idx.headers.get('cache-control', ''))
+        css = client.get('/static/css/04-modals-and-obsidian.css?v=20261224r8')
+        self.assertEqual(css.status_code, 200)
+        self.assertIn('no-cache', css.headers.get('cache-control', ''))
+        self.assertIn('must-revalidate', css.headers.get('cache-control', ''))
+
+

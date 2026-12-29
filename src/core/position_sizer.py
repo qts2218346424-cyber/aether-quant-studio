@@ -10,40 +10,100 @@ RISK_PRESETS: dict[str, dict[str, Any]] = {
     "conservative": {
         "name": "conservative",
         "label": "稳健防守",
-        "description": "低回撤主流波段：单笔风险 0.75R，组合热力上限 2.5%，最高 3x 杠杆",
-        "risk_per_trade_pct": 0.75,
-        "max_portfolio_heat_pct": 2.5,
-        "max_leverage": 3,
-        "max_same_direction": 2,
-        "max_positions": 3,
-        "max_daily_loss_pct": 3.0,
-        "max_entry_margin_pct": 20.0,
+        "description": "低回撤主流波段：单笔风险 1.5R，组合热力上限 5.0%，最高 5x 杠杆",
+        "risk_per_trade_pct": 1.5,
+        "max_portfolio_heat_pct": 5.0,
+        "max_leverage": 5,
+        "max_same_direction": 3,
+        "max_positions": 4,
+        "max_daily_loss_pct": 5.0,
+        "max_entry_margin_pct": 30.0,
     },
     "balanced": {
         "name": "balanced",
         "label": "均衡波段",
-        "description": "默认推荐配置：单笔风险 1.25R，组合热力上限 4.0%，最高 5x 杠杆",
-        "risk_per_trade_pct": 1.25,
-        "max_portfolio_heat_pct": 4.0,
-        "max_leverage": 5,
-        "max_same_direction": 2,
-        "max_positions": 3,
-        "max_daily_loss_pct": 5.0,
-        "max_entry_margin_pct": 25.0,
+        "description": "默认推荐配置：单笔风险 2.5R，组合热力上限 8.0%，最高 10x 杠杆",
+        "risk_per_trade_pct": 2.5,
+        "max_portfolio_heat_pct": 8.0,
+        "max_leverage": 10,
+        "max_same_direction": 4,
+        "max_positions": 5,
+        "max_daily_loss_pct": 10.0,
+        "max_entry_margin_pct": 40.0,
     },
     "active": {
         "name": "active",
         "label": "进取波段",
-        "description": "高弹性进阶配置：单笔风险 2.0R，组合热力上限 6.0%，最高 8x 杠杆",
-        "risk_per_trade_pct": 2.0,
-        "max_portfolio_heat_pct": 6.0,
-        "max_leverage": 8,
-        "max_same_direction": 3,
-        "max_positions": 4,
-        "max_daily_loss_pct": 7.5,
-        "max_entry_margin_pct": 30.0,
+        "description": "高弹性进阶配置：单笔风险 4.0R，组合热力上限 12.0%，最高 20x 杠杆",
+        "risk_per_trade_pct": 4.0,
+        "max_portfolio_heat_pct": 12.0,
+        "max_leverage": 20,
+        "max_same_direction": 5,
+        "max_positions": 8,
+        "max_daily_loss_pct": 15.0,
+        "max_entry_margin_pct": 50.0,
     },
 }
+
+
+_DEFAULT_VOLATILITY_TIERS: dict[str, Any] = {
+    "normal_max_atr_pct": 4.0,
+    "high_max_atr_pct": 10.0,
+    "tiers": {
+        "normal": {
+            "label": "常规波动",
+            "initial_pct": 0.50,
+            "max_leverage": 10,
+            "min_stop_atr_mult": 1.6,
+            "escalate_to_human": False,
+        },
+        "high": {
+            "label": "高波动",
+            "initial_pct": 0.40,
+            "max_leverage": 6,
+            "min_stop_atr_mult": 2.0,
+            "escalate_to_human": False,
+        },
+        "extreme": {
+            "label": "极端妖币",
+            "initial_pct": 0.30,
+            "max_leverage": 4,
+            "min_stop_atr_mult": 2.5,
+            "escalate_to_human": False,
+        },
+    },
+}
+
+
+def classify_volatility_tier(
+    atr_pct: float | None,
+    hybrid_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """根据 ATR% 划分标的高波动率档位，并返回对应仓位与杠杆约束。"""
+    vt_cfg = (hybrid_cfg or {}).get("volatility_tiers") or {}
+    normal_max = float(vt_cfg.get("normal_max_atr_pct", _DEFAULT_VOLATILITY_TIERS["normal_max_atr_pct"]))
+    high_max = float(vt_cfg.get("high_max_atr_pct", _DEFAULT_VOLATILITY_TIERS["high_max_atr_pct"]))
+    tiers_map = vt_cfg.get("tiers") if isinstance(vt_cfg.get("tiers"), dict) else {}
+
+    atr_val = float(atr_pct or 0.0)
+    if atr_val <= 0 or atr_val < normal_max:
+        tier_key = "normal"
+    elif atr_val < high_max:
+        tier_key = "high"
+    else:
+        tier_key = "extreme"
+
+    default_tier = _DEFAULT_VOLATILITY_TIERS["tiers"][tier_key]
+    custom_tier = tiers_map.get(tier_key) if isinstance(tiers_map.get(tier_key), dict) else {}
+    return {
+        "tier": tier_key,
+        "label": str(custom_tier.get("label") or default_tier["label"]),
+        "atr_pct": round(atr_val, 3),
+        "initial_pct": float(custom_tier.get("initial_pct", default_tier["initial_pct"])),
+        "max_leverage": max(1, int(custom_tier.get("max_leverage", default_tier["max_leverage"]))),
+        "min_stop_atr_mult": float(custom_tier.get("min_stop_atr_mult", default_tier["min_stop_atr_mult"])),
+        "escalate_to_human": bool(custom_tier.get("escalate_to_human", default_tier["escalate_to_human"])),
+    }
 
 
 def get_risk_preset(preset_name: str | None) -> dict[str, Any]:
@@ -191,6 +251,7 @@ class PositionSizer:
         tp_state: dict[str, dict[str, Any]] | None = None,
         preset_name: str | None = None,
         min_notional: float = 5.0,
+        is_scale_in: bool = False,
     ) -> dict[str, Any]:
         """先定结构止损 -> 再按 R 风险预算倒推仓位 -> 强平安全缓冲限杠杆 -> 生成 1R/1.5R/2.5R/4R 目标。"""
         bal = float(balance or 0.0)
@@ -216,7 +277,7 @@ class PositionSizer:
                 "tp3": 0.0,
             }
 
-        # 1. 确定结构止损价格，并将止损距离收敛在 [0.8%, 4.5%]
+        # 1. 确定结构止损价格，并将止损距离收敛在 [0.8%, 6.0%]
         sl = None
         if stop_price is not None and float(stop_price) > 0:
             sp = float(stop_price)
@@ -225,16 +286,16 @@ class PositionSizer:
 
         if sl is None:
             atr_p = float(atr_pct or 1.2)
-            raw_dist_pct = max(0.8, min(4.5, atr_p * 1.5))
+            raw_dist_pct = max(0.8, min(6.0, atr_p * 1.5))
             if side_norm == "LONG":
                 sl = entry * (1.0 - raw_dist_pct / 100.0)
-                if support and 0 < entry - float(support) <= entry * 0.045:
+                if support and 0 < entry - float(support) <= entry * 0.06:
                     cand_sl = float(support) * 0.997
                     if entry - cand_sl >= entry * 0.008:
                         sl = cand_sl
             else:
                 sl = entry * (1.0 + raw_dist_pct / 100.0)
-                if resistance and 0 < float(resistance) - entry <= entry * 0.045:
+                if resistance and 0 < float(resistance) - entry <= entry * 0.06:
                     cand_sl = float(resistance) * 1.003
                     if cand_sl - entry >= entry * 0.008:
                         sl = cand_sl
@@ -246,9 +307,9 @@ class PositionSizer:
             if stop_dist_pct < 0.8:
                 stop_dist_pct = 0.8
                 sl = entry * (1.0 - 0.008) if side_norm == "LONG" else entry * (1.0 + 0.008)
-            elif stop_dist_pct > 4.5:
-                stop_dist_pct = 4.5
-                sl = entry * (1.0 - 0.045) if side_norm == "LONG" else entry * (1.0 + 0.045)
+            elif stop_dist_pct > 6.0:
+                stop_dist_pct = 6.0
+                sl = entry * (1.0 - 0.06) if side_norm == "LONG" else entry * (1.0 + 0.06)
             stop_dist = abs(entry - sl)
 
         # 2. 计算现有组合热力与同方向持仓约束
@@ -265,7 +326,7 @@ class PositionSizer:
 
         allowed = True
         block_reason = ""
-        if same_dir_count >= max_same_dir:
+        if (not is_scale_in) and same_dir_count >= max_same_dir:
             allowed = False
             block_reason = f"{side_norm} 同向持仓已达上限 ({same_dir_count}/{max_same_dir})"
         elif remaining_heat_u <= 1e-6:
@@ -293,8 +354,8 @@ class PositionSizer:
                     f"超出单笔/剩余热力预算 {remaining_heat_u:.2f}U"
                 )
 
-        # 4. 杠杆钳位：强平距离至少为 2.5 倍止损距离 + 预设上限 + 交易所上限
-        lev_liq_cap = max(1, int(math.floor(100.0 / max(stop_dist_pct * 2.5 + 0.5, 1.0))))
+        # 4. 杠杆钳位：强平距离至少为 1.8 倍止损距离 + 预设上限 + 交易所上限
+        lev_liq_cap = max(1, int(math.floor(100.0 / max(stop_dist_pct * 1.8 + 0.5, 1.0))))
         preset_lev_cap = int(settings["max_leverage"])
         exch_lev_cap = max(1, int(max_exchange_leverage or 20))
         hard_lev_cap = max(1, min(preset_lev_cap, exch_lev_cap, lev_liq_cap))
@@ -369,3 +430,117 @@ class PositionSizer:
             "remaining_heat_u": round(remaining_heat_u, 2),
             "max_portfolio_heat_pct": max_heat_pct,
         }
+
+    def plan_staged_entry(
+        self,
+        *,
+        balance: float,
+        entry_price: float,
+        side: str,
+        atr_pct: float | None = None,
+        stop_price: float | None = None,
+        support: float | None = None,
+        resistance: float | None = None,
+        risk_pct: float | None = None,
+        ai_size_multiplier: float = 1.0,
+        step_index: int = 0,
+        existing_budget_used_pct: float = 0.0,
+        is_breakeven_locked: bool = False,
+        current_upnl: float = 0.0,
+        open_positions: list[dict[str, Any]] | None = None,
+        tp_state: dict[str, dict[str, Any]] | None = None,
+        preset_name: str | None = None,
+        min_notional: float = 5.0,
+        max_exchange_leverage: int | float = 20,
+        hybrid_cfg: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """按高波动分层与单币分批预算池生成首仓或加仓计划，受 AI 系数与保本铁律约束。"""
+        h_cfg = hybrid_cfg if isinstance(hybrid_cfg, dict) else (self.cfg.get("hybrid_control") or {})
+        vol_tier = classify_volatility_tier(atr_pct, h_cfg)
+        scaling_cfg = h_cfg.get("scaling_plan") if isinstance(h_cfg.get("scaling_plan"), dict) else {}
+        raw_steps = scaling_cfg.get("budget_steps") or [0.40, 0.35, 0.25]
+        budget_steps = [max(0.05, min(1.0, float(x))) for x in raw_steps] or [0.40, 0.35, 0.25]
+        max_adds = max(0, int(scaling_cfg.get("max_adds", 2)))
+        require_be = bool(scaling_cfg.get("require_breakeven_before_add", True))
+
+        ai_mult = max(0.5, min(1.2, float(ai_size_multiplier or 1.0)))
+        step_idx = max(0, int(step_index))
+        used_pct = max(0.0, min(1.0, float(existing_budget_used_pct or 0.0)))
+        settings = self.resolve_settings(preset_name)
+        base_risk_pct = float(risk_pct if risk_pct is not None and float(risk_pct) > 0 else settings["risk_per_trade_pct"])
+        side_norm = "LONG" if str(side).upper() in ("LONG", "BUY", "做多") else "SHORT"
+
+        def _reject(reason: str) -> dict[str, Any]:
+            return {
+                "allowed": False,
+                "reason": reason,
+                "preset": settings["name"],
+                "side": side_norm,
+                "volatility_tier": vol_tier,
+                "step_index": step_idx,
+                "step_budget_pct": 0.0,
+                "budget_used_after_pct": round(used_pct, 4),
+                "ai_size_multiplier": round(ai_mult, 3),
+                "escalate_to_human": bool(vol_tier["escalate_to_human"]),
+                "leverage": 1,
+                "margin": 0.0,
+                "qty": 0.0,
+                "notional": 0.0,
+                "risk_u": 0.0,
+                "risk_pct": 0.0,
+                "sl": 0.0,
+                "tp1": 0.0,
+                "tp2": 0.0,
+                "tp3": 0.0,
+            }
+
+        if step_idx >= 1:
+            if float(current_upnl or 0.0) < 0:
+                return _reject("浮亏状态严禁加仓")
+            if step_idx > max_adds:
+                return _reject(f"加仓次数已达上限 ({max_adds})")
+            if require_be and not is_breakeven_locked:
+                return _reject("首仓尚未锁入保本区，暂不解锁加仓额度")
+            remaining_budget = max(0.0, 1.0 - used_pct)
+            if remaining_budget <= 1e-6:
+                return _reject("单币仓位预算池已用满")
+            raw_step_pct = budget_steps[min(step_idx, len(budget_steps) - 1)]
+            effective_step_pct = min(remaining_budget, raw_step_pct * ai_mult)
+        else:
+            base_initial = min(float(vol_tier["initial_pct"]), budget_steps[0])
+            effective_step_pct = min(1.0, base_initial * ai_mult)
+
+        effective_risk_pct = base_risk_pct * effective_step_pct
+        capped_exch_lev = max(1, min(int(max_exchange_leverage or 20), int(vol_tier["max_leverage"])))
+        effective_atr = atr_pct
+        if stop_price is None and atr_pct is not None and float(atr_pct) > 0:
+            # 高波动档确保止损缓冲至少覆盖波动率对应 ATR 倍数（由 calculate_plan 钳位至安全上限）
+            effective_atr = max(float(atr_pct), float(atr_pct) * (vol_tier["min_stop_atr_mult"] / 1.5))
+
+        plan = self.calculate_plan(
+            balance=balance,
+            entry_price=entry_price,
+            side=side_norm,
+            stop_price=stop_price,
+            atr_pct=effective_atr,
+            support=support,
+            resistance=resistance,
+            risk_pct=effective_risk_pct,
+            max_exchange_leverage=capped_exch_lev,
+            regime_multiplier=1.0,
+            open_positions=open_positions,
+            tp_state=tp_state,
+            preset_name=preset_name,
+            min_notional=min_notional,
+            is_scale_in=(step_idx >= 1),
+        )
+        used_after = min(1.0, used_pct + effective_step_pct) if plan.get("allowed") else used_pct
+        plan.update({
+            "volatility_tier": vol_tier,
+            "step_index": step_idx,
+            "step_budget_pct": round(effective_step_pct, 4),
+            "budget_used_after_pct": round(used_after, 4),
+            "ai_size_multiplier": round(ai_mult, 3),
+            "escalate_to_human": bool(vol_tier["escalate_to_human"]),
+        })
+        return plan

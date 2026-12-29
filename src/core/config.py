@@ -75,13 +75,13 @@ _DEFAULT_TYPESAFE = {
     "max_violation_prob": 0.45,
 }
 _DEFAULT_POSITION_SIZING = {
-    "risk_per_trade_pct": 1.25,
-    "max_portfolio_heat_pct": 4.0,
-    "max_leverage": 5,
-    "max_same_direction": 2,
-    "max_positions": 3,
-    "max_daily_loss_pct": 5.0,
-    "max_entry_margin_pct": 25.0,
+    "risk_per_trade_pct": 2.5,
+    "max_portfolio_heat_pct": 8.0,
+    "max_leverage": 10,
+    "max_same_direction": 4,
+    "max_positions": 5,
+    "max_daily_loss_pct": 10.0,
+    "max_entry_margin_pct": 40.0,
 }
 _DEFAULT_CREATOR_PROMOTION = {
     "enabled": True,
@@ -90,6 +90,80 @@ _DEFAULT_CREATOR_PROMOTION = {
     "copy_trading_url": "",
     "fee_discount_pct": 20,
     "custom_hook": "注册即享最高 20% 手续费永久返还，主页同步实盘量化信号",
+}
+_DEFAULT_HYBRID_CONTROL = {
+    "enabled": True,
+    "action_modes": {
+        "open": "ai_gate",
+        "scale_in": "human_confirm",
+        "scale_out": "rule_auto",
+    },
+    "volatility_tiers": {
+        "normal_max_atr_pct": 4.0,
+        "high_max_atr_pct": 10.0,
+        "tiers": {
+            "normal": {
+                "label": "常规波动",
+                "initial_pct": 0.50,
+                "max_leverage": 10,
+                "min_stop_atr_mult": 1.6,
+                "escalate_to_human": False,
+            },
+            "high": {
+                "label": "高波动",
+                "initial_pct": 0.40,
+                "max_leverage": 6,
+                "min_stop_atr_mult": 2.0,
+                "escalate_to_human": False,
+            },
+            "extreme": {
+                "label": "极端妖币",
+                "initial_pct": 0.30,
+                "max_leverage": 4,
+                "min_stop_atr_mult": 2.5,
+                "escalate_to_human": False,
+            },
+        },
+    },
+    "scaling_plan": {
+        "budget_steps": [0.40, 0.35, 0.25],
+        "max_adds": 2,
+        "require_breakeven_before_add": True,
+    },
+    "approval_queue": {
+        "ttl_seconds": 120,
+        "max_price_drift_pct": 1.5,
+        "on_timeout": "reject",
+        "max_pending_items": 10,
+    },
+    "distribution_radar": {
+        "enabled": True,
+        "warning_score": 40,
+        "danger_score": 70,
+        "block_long_on_danger": True,
+        "escalate_add_on_warning": True,
+    },
+}
+_DEFAULT_NOTIFICATIONS = {
+    "email": {
+        "enabled": False,
+        "smtp_host": "smtp.qq.com",
+        "smtp_port": 465,
+        "use_ssl": True,
+        "username": "",
+        "password": "",
+        "password_env": "SMTP_PASSWORD",
+        "to_emails": [],
+        "subject_prefix": "[苍穹量枢·异动简报]",
+    },
+    "anomaly_digest": {
+        "enabled": True,
+        "schedule_times": ["09:00", "15:00", "21:00"],
+        "urgent_push_on_danger": True,
+        "urgent_cooldown_sec": 14400,
+        "onchain_channels": ["lookonchain", "EmberCN"],
+        "max_scan_symbols": 12,
+    },
 }
 
 
@@ -193,6 +267,8 @@ def load_normalized_config() -> dict[str, Any]:
     ai_committee = _build_section(raw, "ai_committee", _DEFAULT_AI_COMMITTEE)
     typesafe = _build_section(raw, "typesafe", _DEFAULT_TYPESAFE)
     creator_promotion = _build_section(raw, "creator_promotion", _DEFAULT_CREATOR_PROMOTION)
+    hybrid_control = _build_section(raw, "hybrid_control", _DEFAULT_HYBRID_CONTROL)
+    notifications = _build_section(raw, "notifications", _DEFAULT_NOTIFICATIONS)
     position_sizing = _build_section(raw, "position_sizing", _DEFAULT_POSITION_SIZING)
     risk_preset = str(raw.get("risk_preset") or "balanced").strip().lower()
     if risk_preset not in ("conservative", "balanced", "active"):
@@ -203,6 +279,8 @@ def load_normalized_config() -> dict[str, Any]:
             "schema_version": CONFIG_SCHEMA_VERSION,
             "risk_preset": risk_preset,
             "position_sizing": position_sizing,
+            "hybrid_control": hybrid_control,
+            "notifications": notifications,
             "account": account,
             "market": market,
             "signals": signals,
@@ -263,6 +341,13 @@ def _protect_credentials(candidate: dict[str, Any], existing: dict[str, Any]) ->
         incoming_ts = _first_real_credential(cand_ts.get("api_key"))
         stored_ts = _first_real_credential(exist_ts.get("api_key"))
         cand_ts["api_key"] = incoming_ts or stored_ts or ""
+
+    cand_email = (candidate.get("notifications") or {}).get("email")
+    exist_email = (existing.get("notifications") or {}).get("email")
+    if isinstance(cand_email, dict) and isinstance(exist_email, dict):
+        incoming_pwd = _first_real_credential(cand_email.get("password"))
+        stored_pwd = _first_real_credential(exist_email.get("password"))
+        cand_email["password"] = incoming_pwd or stored_pwd or ""
 
 
 def save_normalized_config(cfg: dict[str, Any]) -> None:

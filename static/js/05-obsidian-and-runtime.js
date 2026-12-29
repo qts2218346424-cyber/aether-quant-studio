@@ -1312,7 +1312,14 @@ function applyObsidianPlanToTicket(side, price) {
     }
 
     const savedBottomHeight = parseInt(localStorage.getItem(KEY_BOTTOM_HEIGHT));
-    if (!isNaN(savedBottomHeight) && savedBottomHeight >= 0 && savedBottomHeight <= 1200) {
+    if (!localStorage.getItem('qo_workspace_bottom_v2')) {
+      if (bottomPanel) bottomPanel.classList.add('collapsed', 'collapsed-full');
+      document.documentElement.style.setProperty('--bottom-panel-height', '0px');
+      localStorage.setItem(KEY_BOTTOM_HEIGHT, 0);
+      localStorage.setItem('qo_workspace_bottom_v2', '1');
+      document.getElementById('layout-btn-max')?.classList.add('active');
+      document.getElementById('splitter-chip-max')?.classList.add('active');
+    } else if (!isNaN(savedBottomHeight) && savedBottomHeight >= 0 && savedBottomHeight <= 1200) {
       if (savedBottomHeight === 0) {
         if (bottomPanel) bottomPanel.classList.add('collapsed', 'collapsed-full');
         document.documentElement.style.setProperty('--bottom-panel-height', '0px');
@@ -1487,21 +1494,99 @@ function applyObsidianPlanToTicket(side, price) {
 let currentTradingMode = 'READONLY';
 let isEmergencyStopped = false;
 
-function toggleTradingModeMenu(e) {
-  e.stopPropagation();
-  const m = document.getElementById('mode-dropdown-menu');
-  if (m) m.style.display = m.style.display === 'none' ? 'block' : 'none';
-}
+function positionFloatingPopover(anchorEl, menuEl, preferRight = false) {
+  if (!anchorEl || !menuEl) return;
+  if (menuEl.parentElement !== document.body) {
+    document.body.appendChild(menuEl);
+  }
+  const rect = anchorEl.getBoundingClientRect();
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+  const margin = 12;
 
-document.addEventListener('click', () => {
+  menuEl.style.position = 'fixed';
+  menuEl.style.display = 'block';
+  const menuRect = menuEl.getBoundingClientRect();
+  const mw = menuRect.width || 292;
+  const mh = menuRect.height || 300;
+
+  let left = preferRight ? (rect.right + 8) : rect.left;
+  if (left + mw > vw - margin) {
+    left = Math.max(margin, vw - mw - margin);
+  }
+  if (left < margin) left = margin;
+
+  let top = rect.bottom + 8;
+  if (preferRight && rect.top > vh * 0.45) {
+    // 位于左侧栏底部时，优先底对齐向上展开
+    top = Math.max(margin, rect.bottom - mh);
+  } else if (top + mh > vh - margin) {
+    const upTop = rect.top - mh - 8;
+    top = upTop >= margin ? upTop : Math.max(margin, vh - mh - margin);
+  }
+
+  menuEl.style.left = `${Math.round(left)}px`;
+  menuEl.style.top = `${Math.round(top)}px`;
+  menuEl.style.right = 'auto';
+  menuEl.style.bottom = 'auto';
+}
+window.positionFloatingPopover = positionFloatingPopover;
+
+function closeTradingModeMenu() {
   const m = document.getElementById('mode-dropdown-menu');
   if (m) m.style.display = 'none';
+}
+
+function toggleTradingModeMenu(e) {
+  if (e) e.stopPropagation();
+  const m = document.getElementById('mode-dropdown-menu');
+  const capsule = document.getElementById('trading-mode-capsule');
+  if (!m) return;
+  const isOpen = m.style.display === 'block';
+  if (typeof closeReportsDropdown === 'function') closeReportsDropdown();
+  if (isOpen) {
+    closeTradingModeMenu();
+    return;
+  }
+  positionFloatingPopover(capsule, m, false);
+}
+
+function openSimulationWorkspace(e) {
+  if (e) e.stopPropagation();
+  closeTradingModeMenu();
+  if (typeof switchWorkspace === 'function') {
+    switchWorkspace('simulation');
+  }
+}
+window.openSimulationWorkspace = openSimulationWorkspace;
+
+document.addEventListener('click', (e) => {
+  const m = document.getElementById('mode-dropdown-menu');
+  const capsule = document.getElementById('trading-mode-capsule');
+  if (m && m.style.display !== 'none') {
+    if (!m.contains(e.target) && (!capsule || !capsule.contains(e.target))) {
+      closeTradingModeMenu();
+    }
+  }
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeTradingModeMenu();
+    if (typeof closeReportsDropdown === 'function') closeReportsDropdown();
+  }
+});
+
+window.addEventListener('resize', () => {
+  closeTradingModeMenu();
+  if (typeof closeReportsDropdown === 'function') closeReportsDropdown();
 });
 
 async function selectTradingMode(mode, e) {
   if (e) e.stopPropagation();
-  const m = document.getElementById('mode-dropdown-menu');
-  if (m) m.style.display = 'none';
+  closeTradingModeMenu();
+  if (mode !== currentTradingMode && ['LIVE','MICRO_LIVE'].includes(currentTradingMode) &&
+      !confirm('切换模式将关闭自动交易，之前的实盘仓位将转为人工管理。交易所已有委托仍可能成交。继续切换？')) return;
   
   if (mode === 'LIVE' || mode === 'MICRO_LIVE') {
     if (!confirm(`⚠️ 警告: 您即将切换到实盘模式 [${mode}]，真实资金将受策略开仓规则支配！确认继续吗？`)) {
@@ -1516,15 +1601,15 @@ async function selectTradingMode(mode, e) {
       body: JSON.stringify({ mode })
     });
     const data = await res.json();
-    if (data.ok || data.trading_mode) {
-      applyTradingModeUI(data.trading_mode || mode);
-      showNotificationToast(`交易分级模式已切换为: ${data.trading_mode || mode}`);
+    const resolved = data.new_mode || data.trading_mode || mode;
+    if (data.ok || data.new_mode || data.trading_mode) {
+      applyTradingModeUI(resolved);
+      showNotificationToast(`交易分级模式已切换为: ${resolved}`);
     } else {
       alert(`模式切换提示: ${data.message || data.error || '失败'}`);
     }
   } catch(err) {
-    showNotificationToast(`切换请求已发送: ${mode}`);
-    applyTradingModeUI(mode);
+    alert('尚未确认服务器的交易模式，请刷新核对后再操作。');
   }
 }
 
@@ -1532,8 +1617,6 @@ function applyTradingModeUI(mode) {
   currentTradingMode = mode;
   const label = document.getElementById('trading-mode-label');
   const capsule = document.getElementById('trading-mode-capsule');
-  if (!label || !capsule) return;
-  
   const map = {
     'READONLY': { t: '只读预览 (READONLY)', c: '' },
     'SHADOW': { t: '影子观察 (SHADOW)', c: 'micro' },
@@ -1542,8 +1625,32 @@ function applyTradingModeUI(mode) {
     'LIVE': { t: '全额实盘 (LIVE)', c: 'live' }
   };
   const item = map[mode] || { t: mode, c: '' };
-  label.textContent = item.t;
-  capsule.className = `trading-mode-capsule ${item.c}`;
+
+  if (label && capsule) {
+    label.textContent = item.t;
+    capsule.className = `trading-mode-capsule ${item.c}`;
+  }
+
+  document.querySelectorAll('.mode-opt[data-mode]').forEach(opt => {
+    opt.classList.toggle('active', opt.dataset.mode === mode);
+  });
+
+  document.querySelectorAll('.v3-sim-mode-card[data-sim-mode]').forEach(card => {
+    const isAct = card.dataset.simMode === mode;
+    card.classList.toggle('active', isAct);
+    const st = card.querySelector('.v3-sim-card-state');
+    if (st) st.textContent = isAct ? '✅ 当前已激活' : '点击切换';
+  });
+
+  const simPill = document.getElementById('sim-ws-current-mode-pill');
+  if (simPill) {
+    simPill.textContent = item.t;
+    simPill.className = `v3-pill ${mode === 'PAPER' ? 'bull' : (mode === 'LIVE' ? 'bear' : (mode === 'MICRO_LIVE' || mode === 'SHADOW' ? 'warn' : 'info'))}`;
+  }
+  const simKpiState = document.getElementById('sim-kpi-state');
+  if (simKpiState) simKpiState.textContent = mode;
+
+  if (typeof window.syncSimpleModeUI === 'function') window.syncSimpleModeUI();
 }
 
 // 紧急急停交互
@@ -1572,13 +1679,13 @@ async function executeEmergencyKill(mode) {
       body: JSON.stringify({ mode, reason: '用户前端一键紧急急停' })
     });
     const d = await res.json();
+    if (!res.ok || !d.ok) throw new Error('未收到急停确认');
     isEmergencyStopped = true;
     updateKillBadgeUI(true);
-    alert(`🚨 【紧急急停已生效】\n${d.message || '自动交易已关闭，开仓入口已锁死'}\n已撤销挂单数: ${d.cancelled_orders?.cancelled_count ?? 0}`);
+    const results = Object.entries(d.flatten_results || {}).map(([s,r]) => s + '：' + r).join('\n');
+    alert('自动交易已关闭，手动仓与未知挂单保留。请核对交易所。\n' + results);
   } catch(e) {
-    isEmergencyStopped = true;
-    updateKillBadgeUI(true);
-    alert('🚨 紧急急停指令已发送至服务器！');
+    alert('未确认急停是否生效，请立即核对服务器和交易所。');
   }
 }
 
@@ -1588,13 +1695,12 @@ async function resumeEmergencyStop() {
       method: 'POST'
     });
     const d = await res.json();
+    if (!res.ok || !d.ok) throw new Error('解除急停未确认');
     isEmergencyStopped = false;
     updateKillBadgeUI(false);
     showNotificationToast(d.message || '紧急急停已成功解除');
   } catch(e) {
-    isEmergencyStopped = false;
-    updateKillBadgeUI(false);
-    showNotificationToast('紧急急停解除指令已送达');
+    showNotificationToast('尚未确认急停已解除，请刷新核对。');
   }
 }
 
@@ -1712,10 +1818,27 @@ if (_origUpdateUI) {
 
 // ===== Init =====
 async function initSymbols() {
+  const initialSymbol = currentSymbol;
   try {
     const res = await fetch('/api/status');
     const d = await res.json();
+    syncPositionBoundary(d);
+    if (d.trading_mode) {
+      applyTradingModeUI(d.trading_mode);
+    } else if (d.live_trading_enabled) {
+      applyTradingModeUI('LIVE');
+    } else if (d.paper_trading) {
+      applyTradingModeUI('PAPER');
+    }
+    if (d.emergency_stopped !== undefined) {
+      updateKillBadgeUI(d.emergency_stopped);
+    }
+    if (d.circuit_breaker) {
+      updateCircuitBreakerUI(d.circuit_breaker);
+    }
     let syms = d.all_symbols || d.symbols || [];
+    // 邮件深链或手动选币优先于启动时的持仓偏好。
+    if (currentSymbol && (currentSymbol !== initialSymbol || window.briefChartSelected)) return;
     if (!syms || syms.length === 0) {
       syms = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT'];
     }

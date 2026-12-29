@@ -6,6 +6,9 @@ aiohttp==3.10.0
 pandas==2.2.0
 numpy==1.26.0
 Pillow==11.3.0
+# Imported by the web trading engine even when AI execution is off
+typesafe-sdk==0.7.0
+httpx2==2.13.0
 
 # Optional: Windows System Tray Control Center (src/desktop/tray_app.py)
 # PyQt5>=5.15.0

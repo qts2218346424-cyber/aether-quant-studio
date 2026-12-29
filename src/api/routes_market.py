@@ -8,8 +8,21 @@ from fastapi.responses import JSONResponse
 
 from config import load_config
 from src.api.context import get_trader
+from src.integrations.market_brief import MarketBrief
+from src.integrations.brief_schedule import delivery_status
 
 router = APIRouter(tags=["market"])
+
+
+@router.get("/api/market-brief")
+async def get_market_brief():
+    """网页只读：刷新不会发信、读取持仓或生成交易指令。"""
+    t = get_trader()
+    brief = getattr(t, "market_brief", None)
+    if brief is None or brief.client is not t.client or brief.symbols != t.symbols:
+        brief = t.market_brief = MarketBrief(t.client, t.news_fetcher, list(t.symbols))
+    snapshot = await brief.snapshot()
+    return JSONResponse({**snapshot, "delivery": delivery_status()}, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/api/status")

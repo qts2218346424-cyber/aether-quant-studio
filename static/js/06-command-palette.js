@@ -61,6 +61,24 @@ function buildCommandCatalog(query) {
     },
     {
       group: 'v3.0 聚焦工作区切换',
+      icon: '🧪',
+      title: '切换至：模拟实盘与运行模式中心',
+      sub: '只读预览 / 影子观察 / 模拟实盘 / 小微与全额实盘切换',
+      hint: 'Simulation',
+      keywords: 'paper simulation 模拟 实盘 只读 模式',
+      run: () => { if (typeof switchWorkspace === 'function') switchWorkspace('simulation'); }
+    },
+    {
+      group: 'v3.0 聚焦工作区切换',
+      icon: '📑',
+      title: '切换至：复盘与研报独立工作台',
+      sub: '今日交易战报、AI 总结、习惯雷达与策略自进化',
+      hint: 'Reports',
+      keywords: 'reports review 复盘 研报 战报 报告',
+      run: () => { if (typeof switchWorkspace === 'function') switchWorkspace('reports'); }
+    },
+    {
+      group: 'v3.0 聚焦工作区切换',
       icon: '✍️',
       title: '切换至：内容运营工作区',
       sub: '观点自动兑现追踪 + 战绩连载 + 栏目化创作',
