@@ -65,6 +65,7 @@ class CostParams:
     slip_pct: float = DEFAULT_SLIP_PCT
     funding_pct_per_8h: float = FUNDING_PCT_PER_8H
     apply_funding: bool = True
+    stop_impact_pct: float = 0.05
 
 
 @dataclass
@@ -191,8 +192,14 @@ def breakeven_active(pos: PositionSim, params: ManualParams) -> bool:
     return pos.peak_pnl >= params.breakeven_pct
 
 
+def _stop_fill(stop, opened, is_long, impact_pct):
+    gap_fill = min(stop, opened) if is_long else max(stop, opened)
+    impact = max(0.0, min(float(impact_pct), 99.0)) / 100
+    return gap_fill * (1 - impact if is_long else 1 + impact)
+
+
 def simulate_trade_manual(pos: PositionSim, closes, highs, lows, atr_arr,
-                          params: ManualParams, interval: str) -> tuple:
+                          params: ManualParams, interval: str, *, opens=None, stop_impact_pct=0.0) -> tuple:
     """手动打法生命周期: 硬止损 → 保本 → 回调加仓 → 分批止盈 → 尾仓跟踪 → 软止损 → 超时
 
     返回 (exits, hold_bars, final_reason), 与 simulate_trade 同构,
@@ -214,7 +221,9 @@ def simulate_trade_manual(pos: PositionSim, closes, highs, lows, atr_arr,
         hard_stop = avg - hard_dist if pos.is_long else avg + hard_dist
         hard_hit = (lo <= hard_stop) if pos.is_long else (hi >= hard_stop)
         if hard_hit:
-            pos.close(pos.remaining, hard_stop, "hard_stop", i)
+            opened = float(opens[i]) if opens is not None else hard_stop
+            fill = _stop_fill(hard_stop, opened, pos.is_long, stop_impact_pct)
+            pos.close(pos.remaining, fill, "hard_stop", i)
             return pos.exits, i - pos.entry_idx, "hard_stop"
 
         # 2) 保本止损: 峰值浮盈达标后激活(持久标记), 价格回到加权均价即全平
@@ -275,7 +284,7 @@ def simulate_trade_manual(pos: PositionSim, closes, highs, lows, atr_arr,
 
 
 def simulate_trade(pos: PositionSim, closes, highs, lows, atr_arr,
-                   params: ExitParams, interval: str) -> tuple:
+                   params: ExitParams, interval: str, *, opens=None, stop_impact_pct=0.0) -> tuple:
     """走完一笔交易的生命周期, 返回 (exits, hold_bars, final_reason)"""
     n = len(closes)
     entry = pos.entry_price
@@ -304,7 +313,9 @@ def simulate_trade(pos: PositionSim, closes, highs, lows, atr_arr,
         hard_stop = entry - hard_dist if pos.is_long else entry + hard_dist
         hard_hit = (lo <= hard_stop) if pos.is_long else (hi >= hard_stop)
         if hard_hit:
-            pos.close(pos.remaining, hard_stop, "hard_stop", i)
+            opened = float(opens[i]) if opens is not None else hard_stop
+            fill = _stop_fill(hard_stop, opened, pos.is_long, stop_impact_pct)
+            pos.close(pos.remaining, fill, "hard_stop", i)
             return pos.exits, i - pos.entry_idx, "hard_stop"
 
         # 1.5) 峰值回撤止损: 浮盈曾≥1ATR后, 价格从持仓峰值回撤≥N×ATR即清仓。
@@ -538,6 +549,7 @@ async def backtest_symbol(client, symbol: str, interval: str,
     long_th = float(strategy_cfg.get("long_threshold", threshold))
     short_th = float(strategy_cfg.get("short_threshold", threshold))
 
+    opens = [float(row[1]) for row in klines]
     lookback = 300
     trades: list[Trade] = []
     i = lookback
@@ -575,10 +587,12 @@ async def backtest_symbol(client, symbol: str, interval: str,
         pos = PositionSim(side, float(closes[i]), i)
         if manual_params is not None:
             exits, hold_bars, final_reason = simulate_trade_manual(
-                pos, closes, highs, lows, atr_arr, manual_params, interval)
+                pos, closes, highs, lows, atr_arr, manual_params, interval,
+                opens=opens, stop_impact_pct=costs.stop_impact_pct)
         else:
             exits, hold_bars, final_reason = simulate_trade(
-                pos, closes, highs, lows, atr_arr, exit_params, interval)
+                pos, closes, highs, lows, atr_arr, exit_params, interval,
+                opens=opens, stop_impact_pct=costs.stop_impact_pct)
         trade = Trade(symbol=symbol, side=side, entry_idx=i,
                       entry_price=pos.avg_entry, entry_time=int(klines[i][0]),
                       exits=exits, hold_bars=hold_bars, final_reason=final_reason)

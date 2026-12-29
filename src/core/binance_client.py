@@ -359,9 +359,13 @@ class BinanceFuturesClient:
         tick = await self._price_tick(symbol)
         price_d = (Decimal(str(price)) / tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick
         price_str = format(price_d.normalize(), "f")
-        normalized = await self.normalize_quantity(symbol, qty)
-        if normalized <= 0:
-            raise ValueError(f"quantity is below exchange minimum for {symbol}")
+        is_hedge_exit = (side, position_side) in {("SELL", "LONG"), ("BUY", "SHORT")}
+        if is_hedge_exit:
+            normalized = await self.normalize_quantity(symbol, qty)
+            if normalized <= 0:
+                raise ValueError(f"quantity is below exchange minimum for {symbol}")
+        else:
+            normalized, _, _ = await self.validate_market_open_quantity(symbol, price_d, qty)
         client_order_id = client_order_id or f"lim-{uuid.uuid4().hex}"
         decimals = self._qty_decimals(normalized)
         for attempt in range(decimals + 1):
@@ -427,8 +431,10 @@ class BinanceFuturesClient:
     async def validate_market_open_quantity(self, symbol: str, price, quantity) -> tuple[float, float, float]:
         """Validate a proposed opening quantity against live market-order quantity and notional limits."""
         step, min_qty, max_qty, min_notional = await self._quantity_rule(symbol)
-        normalized = (Decimal(str(quantity)) / step).to_integral_value(
-            rounding=ROUND_DOWN) * step
+        amount = Decimal(str(quantity))
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError(f"invalid quantity for {symbol}")
+        normalized = (amount / step).to_integral_value(rounding=ROUND_DOWN) * step
         if normalized <= 0 or (min_qty > 0 and normalized < min_qty):
             raise ValueError(f"quantity is below the market minimum for {symbol}")
         if max_qty > 0 and normalized > max_qty:
@@ -436,7 +442,7 @@ class BinanceFuturesClient:
                 f"quantity {normalized} exceeds market maximum {max_qty} for {symbol}"
             )
         mark_price = Decimal(str(price))
-        if mark_price <= 0:
+        if not mark_price.is_finite() or mark_price <= 0:
             raise ValueError(f"invalid market price for {symbol}")
         notional = normalized * mark_price
         if min_notional > 0 and notional < min_notional:

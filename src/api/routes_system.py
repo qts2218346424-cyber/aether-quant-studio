@@ -6,7 +6,7 @@ import asyncio
 import os
 import time
 import aiohttp
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from ai_committee import AICommittee
 from binance_client import BinanceFuturesClient
@@ -122,6 +122,12 @@ async def update_config(data: dict):
             cfg["ws_url"] = "wss://fstream.binance.com"
         account_node["ws_url"] = cfg["ws_url"]
         binance_creds_updated = True
+
+    if "risk" in data:
+        try:
+            t.risk.parse_config(cfg.get("risk"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
 
     save_config(cfg)
     t.cfg = cfg

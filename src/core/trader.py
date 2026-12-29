@@ -1123,11 +1123,16 @@ class Trader:
                 for row in bot_records if row.get("type") == "close"
             )
             commission = sum(
-                abs(float(row.get("commission", 0) or 0))
+                abs(float(row.get("commission", row.get("estimated_commission", 0)) or 0))
                 for row in bot_records
             )
-            self.risk.seed_daily_realized_pnl(realized - commission)
+            funding_debits = sum(
+                min(0.0, float(row.get("funding", 0) or 0))
+                for row in records if row.get("type") == "funding"
+            )
+            self.risk.seed_daily_realized_pnl(realized - commission + funding_debits)
         except Exception as exc:
+            self.risk.trip_circuit_breaker('Daily loss state requires journal recovery')
             print(f"[Trader] 恢复当日风控盈亏失败: {exc}")
 
     async def start(self):
@@ -1148,6 +1153,8 @@ class Trader:
         if self._position_snapshot_valid:
             self._restore_long_track(open_pos)
             await self._restore_position_state(open_pos)
+        elif self.risk.circuit_breaker_reason == "Exchange position snapshot unavailable":
+            self.risk.circuit_breaker_reason = "Startup position snapshot unavailable; restart required"
         self._seed_daily_risk_from_journal()
         try:
             sync_result = await self.sync_trade_journal(force=True)
@@ -2474,6 +2481,12 @@ class Trader:
         else:
             self._streak_losses = 0
 
+    @staticmethod
+    def _estimated_close_commission(entry_price, exit_price, qty):
+        if not all(math.isfinite(value) and value > 0 for value in (entry_price, exit_price, qty)):
+            return 0.0
+        return (entry_price + exit_price) * qty * 0.0005
+
     @_exclusive_execution(entry=False)
     async def _close_pos(self, symbol: str, side: str, qty: float, reason: str,
                          entry_price: float | None = None,
@@ -2538,11 +2551,12 @@ class Trader:
                         "status": execution["status"],
                     }
                     self.trades_log.append(record)
+                    fee = Trader._estimated_close_commission(entry_price, exit_price, actual_qty)
                     journal.record_close(
                         symbol, side, actual_qty, entry_price, exit_price, reason,
-                        pnl, pnl_pct, order_id=execution["order_id"],
+                        pnl, pnl_pct, order_id=execution["order_id"], estimated_commission=fee,
                     )
-                    self.risk.record_realized_pnl(pnl)
+                    self.risk.record_realized_pnl(pnl - fee)
                     self._record_close_cooldown(symbol, pnl)
                     self._record_execution_event(
                         "CLOSE", "dust_cleanup", symbol, side, reason,
@@ -2623,11 +2637,12 @@ class Trader:
                 "status": execution["status"],
             }
             self.trades_log.append(record)
+            fee = Trader._estimated_close_commission(entry_price, exit_price, actual_qty)
             journal.record_close(
                 symbol, side, actual_qty, entry_price, exit_price, reason, pnl, pnl_pct,
-                order_id=execution["order_id"],
+                order_id=execution["order_id"], estimated_commission=fee,
             )
-            self.risk.record_realized_pnl(pnl)
+            self.risk.record_realized_pnl(pnl - fee)
             self._record_close_cooldown(symbol, pnl)
             outcome = "success" if execution["completed"] else "partial"
             self._record_execution_event(
@@ -2715,13 +2730,28 @@ class Trader:
             "message": "紧急急停已成功解除，系统风控恢复正常监控态",
         }
 
+    def _reconcile_exchange_positions(self, positions):
+        managed = dict(self.tp_state)
+        for row in positions:
+            symbol, side = row.get("symbol"), row.get("positionSide")
+            if symbol in self.grid_state and side in ("LONG", "SHORT"):
+                managed[(symbol, side)] = {"side": side, "source": "grid"}
+        report = self.risk.reconcile_positions(positions, managed)
+        self._clean_reconciliation_count = (
+            0 if report["discrepancies"] else getattr(self, "_clean_reconciliation_count", 0) + 1
+        )
+        if (self._clean_reconciliation_count >= 2 and self.risk.circuit_breaker_active
+                and self.risk.circuit_breaker_reason == "Exchange position snapshot unavailable"):
+            self.risk.reset_circuit_breaker()
+        return report
+
     async def _reconciliation_loop(self):
         """常驻周期性仓位对账守护协程 (每25秒运行一次)"""
         await asyncio.sleep(8)
         while self.running:
             try:
                 positions = await self.client.get_positions()
-                report = self.risk.reconcile_positions(positions, self.tp_state)
+                report = self._reconcile_exchange_positions(positions)
                 if report.get("discrepancies"):
                     for disc in report["discrepancies"]:
                         print(f"⚠️ [仓位对账报警] {disc['type']} - {disc['symbol']}: {disc['message']}")
@@ -2733,15 +2763,16 @@ class Trader:
                 self.reconciliation_log.append(report)
                 if len(self.reconciliation_log) > 50:
                     self.reconciliation_log = self.reconciliation_log[-50:]
-            except Exception as exc:
-                self.risk.trip_circuit_breaker(f"交易所持仓查询网络异常: {exc}")
+            except Exception:
+                self._clean_reconciliation_count = 0
+                self.risk.trip_circuit_breaker("Exchange position snapshot unavailable")
             await asyncio.sleep(25)
 
     async def run_reconciliation_now(self) -> dict:
         """立即执行一次手动对账"""
         try:
             positions = await self.client.get_positions()
-            report = self.risk.reconcile_positions(positions, self.tp_state)
+            report = self._reconcile_exchange_positions(positions)
             return {"ok": True, **report}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -3334,30 +3365,42 @@ class Trader:
         state = {"symbol": symbol, "center": center, "spacing": spacing, "atr": atr,
                  "lev": lev, "started": time.time(), "round_trips": 0,
                  "grid_pnl": 0.0, "winding_down": False, "rungs": []}
+        self.grid_state[symbol] = state
         try:
             for i in range(1, rungs + 1):
                 bp = center - i * spacing
                 sp = center + i * spacing
                 bq = await self.client.quantity_for_notional(symbol, bp, rung_notional)
                 sq = await self.client.quantity_for_notional(symbol, sp, rung_notional)
-                cid_b = f"gridbot-{symbol[:6]}-B{i}-{tag}"
-                cid_s = f"gridbot-{symbol[:6]}-S{i}-{tag}"
-                ob = await self.client.place_limit_order(symbol, "BUY", "LONG", bq, bp, cid_b)
-                os_ = await self.client.place_limit_order(symbol, "SELL", "SHORT", sq, sp, cid_s)
-                state["rungs"].append({
+                rung = {
                     "i": i, "long_qty": bq, "short_qty": sq,
                     "buy_price": bp, "sell_price": sp,
-                    "buy_id": str(ob.get("orderId")), "buy_phase": "entry",
-                    "sell_id": str(os_.get("orderId")), "sell_phase": "entry",
-                })
-        except Exception as e:
-            print(f"[网格] {symbol} 挂单失败, 撤销已挂: {e}")
-            try:
-                await self.client.cancel_all_orders(symbol)
-            except Exception:
-                pass
+                    "buy_id": None, "buy_phase": "done",
+                    "sell_id": None, "sell_phase": "done",
+                }
+                state["rungs"].append(rung)
+                for leg, side, direction, quantity, price in (
+                    ("buy", "BUY", "LONG", bq, bp), ("sell", "SELL", "SHORT", sq, sp),
+                ):
+                    order = await self.client.place_limit_order(
+                        symbol, side, direction, quantity, price, f"gridbot-{i}-{leg[0]}-{tag}")
+                    rung[f"{leg}_id"] = str(order["orderId"])
+                    rung[f"{leg}_phase"] = "entry"
+                    if getattr(self, "_position_state_ready", False) and not self._persist_position_state():
+                        raise RuntimeError("Grid state persistence unavailable")
+        except Exception:
+            state["winding_down"] = True
+            self.risk.trip_circuit_breaker(f"Grid submission requires reconciliation: {symbol}")
+            # Cancel only orders this grid placed. Keep state for possible fills.
+            for rung in state["rungs"]:
+                for leg in ("buy", "sell"):
+                    order_id = rung[f"{leg}_id"]
+                    if order_id:
+                        try:
+                            await self.client.cancel_order(symbol, order_id=order_id)
+                        except Exception:
+                            pass
             return
-        self.grid_state[symbol] = state
         self._record_execution_event(
             "GRID", "success", symbol, "NEUTRAL",
             f"开网格两头吃: 每侧{rungs}层 间距{spacing:.6f} 杠杆{lev}x",
@@ -4506,8 +4549,29 @@ class Trader:
                     })
                 external_records.append(base)
 
+            try:
+                funding = await self.client.get_income_history(
+                    "FUNDING_FEE", start_time=start_ms, end_time=end_ms,
+                )
+            except Exception:
+                funding = []
+                errors["funding"] = "Funding snapshot unavailable; retaining last known debits"
+            for row in funding:
+                stamp = int(row.get("time") or 0)
+                tx = row.get("tranId")
+                amount = float(row.get("income") or 0)
+                if (tx is not None and start_ms <= stamp <= end_ms and row.get("asset") == "USDT"
+                        and math.isfinite(amount) and amount < 0):
+                    external_records.append({
+                        "type": "funding", "source": "binance", "symbol": row.get("symbol"),
+                        "timestamp": stamp // 1000, "funding": amount,
+                        "external_id": f"binance:funding:{tx}",
+                    })
+
             merge_result = journal.merge_external_records(
                 date_str, external_records)
+            if date_str == datetime.now().strftime("%Y-%m-%d"):
+                self._seed_daily_risk_from_journal()
             result = {
                 "success": True,
                 "date": date_str,
@@ -4784,6 +4848,11 @@ class Trader:
             ref_price = float(ticker["lastPrice"])
         except Exception:
             return {"error": "Fresh reference price unavailable"}
+
+        try:
+            qty, _, _ = await self.client.validate_market_open_quantity(symbol, ref_price, qty)
+        except (ValueError, ArithmeticError):
+            return {"error": "Invalid order quantity or below exchange minimum"}
 
         passed, eff_lev, gate_reason, gate_details = self.risk.check_execution_risk_gate(
             symbol=symbol,

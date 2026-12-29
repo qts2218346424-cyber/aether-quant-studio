@@ -1,6 +1,8 @@
 """交易日志持久化 + 每日报告 + AI总结学习"""
 import json
 import os
+import shutil
+from src.core.atomic_json import atomic_write_json
 from datetime import datetime, date
 from pathlib import Path
 
@@ -20,7 +22,15 @@ class TradeJournal:
             return self._cache[date_str]
         f = self._file(date_str)
         if f.exists():
-            records = json.loads(f.read_text(encoding="utf-8"))
+            try:
+                records = json.loads(f.read_text(encoding="utf-8"))
+                if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+                    raise ValueError("Unexpected journal schema")
+            except (ValueError, UnicodeError) as exc:
+                backup = f.with_suffix(".corrupt.json")
+                if not backup.exists():
+                    shutil.copyfile(f, backup)
+                raise ValueError(f"Corrupt trade journal for {date_str}; original preserved") from exc
         else:
             records = []
         self._cache[date_str] = records
@@ -28,8 +38,7 @@ class TradeJournal:
 
     def _save(self, date_str: str):
         records = self._cache.get(date_str, [])
-        self._file(date_str).write_text(
-            json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
+        atomic_write_json(self._file(date_str), records)
 
     def record_open(self, symbol: str, side: str, qty: float, price: float,
                     leverage: int = 10, margin: float = 0, score: float = 0,
@@ -59,7 +68,7 @@ class TradeJournal:
 
     def record_close(self, symbol: str, side: str, qty: float,
                      entry_price: float, exit_price: float, reason: str,
-                     pnl: float = 0, pnl_pct: float = 0, order_id=None):
+                     pnl: float = 0, pnl_pct: float = 0, order_id=None, estimated_commission: float = 0):
         """记录平仓(含盈亏)"""
         now = datetime.now()
         date_str = now.strftime("%Y-%m-%d")
@@ -76,6 +85,7 @@ class TradeJournal:
             "reason": reason,
             "pnl": round(pnl, 4),
             "pnl_pct": round(pnl_pct, 2),
+            "estimated_commission": estimated_commission,
         }
         if order_id is not None:
             record["order_id"] = order_id

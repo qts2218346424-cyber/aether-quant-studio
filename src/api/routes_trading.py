@@ -6,7 +6,7 @@ import asyncio
 import datetime as dt
 import logging
 from datetime import datetime, timedelta
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from obsidian_bridge import obsidian_bridge
@@ -53,8 +53,8 @@ async def chart_limit_order(data: dict):
         )
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
-    except (RuntimeError, asyncio.TimeoutError) as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+    except (RuntimeError, OSError):
+        return JSONResponse({"ok": False, "error": "Exchange order service unavailable"}, status_code=502)
 
 
 @router.get("/api/signals")
@@ -252,7 +252,10 @@ async def export_trades_md(date: str = None):
 @router.post("/api/close")
 async def close_position(data: dict):
     """平仓 {symbol}"""
-    return await get_trader().close_position(data["symbol"])
+    symbol = data.get("symbol")
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise HTTPException(status_code=422, detail="symbol is required")
+    return await get_trader().close_position(symbol.strip().upper())
 
 
 @router.post("/api/auto_trade")

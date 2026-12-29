@@ -201,7 +201,14 @@ class PositionSizer:
         side_norm = "LONG" if str(side).upper() in ("LONG", "BUY", "做多") else "SHORT"
         settings = self.resolve_settings(preset_name)
 
-        if not (math.isfinite(bal) and bal > 0 and math.isfinite(entry) and entry > 0):
+        sizing_inputs = (stop_price, atr_pct, support, resistance, risk_pct,
+                         max_exchange_leverage, regime_multiplier, min_notional)
+        try:
+            optional_valid = all(v is None or (not isinstance(v, bool) and math.isfinite(float(v))
+                                               and float(v) >= 0) for v in sizing_inputs)
+        except (TypeError, ValueError, OverflowError):
+            optional_valid = False
+        if not (optional_valid and math.isfinite(bal) and bal > 0 and math.isfinite(entry) and entry > 0):
             return {
                 "allowed": False,
                 "reason": "账户余额或入场价格无效",

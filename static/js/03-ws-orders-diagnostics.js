@@ -9,6 +9,21 @@ function connectWS() {
 }
 
 function updateUI(d) {
+  const connection = document.getElementById('ws-text');
+  const indicator = document.getElementById('ws-dot');
+  if (d.error) {
+    connection.dataset.runtimeState = 'disconnected';
+    connection.textContent = 'Account data unavailable (showing last snapshot)';
+    connection.title = String(d.error);
+    indicator.className = 'conn-dot';
+    return;
+  }
+  if (connection.dataset.runtimeState === 'disconnected' && ws?.readyState === WebSocket.OPEN) {
+    connection.dataset.runtimeState = 'connected';
+    connection.textContent = I18N[currentLanguage].connected;
+    connection.removeAttribute('title');
+    indicator.className = 'conn-dot on';
+  }
   // Stats
   if (d.balance !== undefined) smoothAnimateNumber(document.getElementById('s-balance'), Number(d.balance), { suffix: ' U', decimals: 2 });
   if (d.unrealized_pnl !== undefined) {
@@ -580,9 +595,10 @@ async function submitQuickOrder() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (data.error) {
-      errEl.textContent = '下单被拒绝: ' + data.error;
+    const isJSON = (res.headers.get('content-type') || '').includes('application/json');
+    const data = isJSON ? await res.json() : {};
+    if (!res.ok || !isJSON || data.ok === false || data.error) {
+      errEl.textContent = '下单被拒绝: ' + (data.error || data.detail || `HTTP ${res.status}`);
       errEl.style.display = 'block';
       submitBtn.disabled = false;
       submitBtn.textContent = currentQuickOrder.side === 'LONG' ? `🟢 立即做多 ${currentQuickOrder.symbol}` : `🔴 立即做空 ${currentQuickOrder.symbol}`;

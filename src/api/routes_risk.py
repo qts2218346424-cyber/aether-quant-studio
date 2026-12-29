@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import time
 from datetime import datetime
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from config import load_config, save_config
 from position_sizer import PositionSizer, RISK_PRESETS, compute_portfolio_heat, get_risk_preset
@@ -278,16 +279,31 @@ async def calc_risk_position_plan(data: dict):
     t = get_trader()
     cfg = load_config()
     sizer = getattr(t, "position_sizer", None) or PositionSizer(cfg)
-    balance = data.get("balance")
+    inputs = {}
+    for name in ("balance", "entry_price", "stop_price", "atr_pct", "risk_pct"):
+        value = data.get(name)
+        if value is None and name != "entry_price":
+            continue
+        try:
+            parsed = float(value)
+            if isinstance(value, bool) or not math.isfinite(parsed) or parsed <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail=f"{name} must be finite and positive") from None
+        inputs[name] = parsed
+    side = str(data.get("side") or "LONG").upper()
+    if side not in ("LONG", "SHORT"):
+        raise HTTPException(status_code=422, detail="side must be LONG or SHORT")
+    balance = inputs.get("balance")
     open_positions: list[dict] = []
-    if balance is None or float(balance or 0) <= 0:
+    if balance is None:
         try:
             acc = await t.client.get_account()
-            balance = float(acc.get("availableBalance") or acc.get("totalWalletBalance") or 1000.0)
+            balance = float(acc.get("availableBalance") or acc["totalWalletBalance"])
             raw_pos = await t.client.get_positions()
-            open_positions = [p for p in (raw_pos or []) if abs(float(p.get("positionAmt", 0) or 0)) > 0]
+            open_positions = [p for p in raw_pos if abs(float(p.get("positionAmt", 0) or 0)) > 0]
         except Exception:
-            balance = 1000.0
+            raise HTTPException(status_code=502, detail="Account snapshot unavailable") from None
 
     symbol = str(data.get("symbol") or "BTCUSDT").upper().strip()
     max_exch_lev = 20
@@ -298,11 +314,11 @@ async def calc_risk_position_plan(data: dict):
 
     plan = sizer.calculate_plan(
         balance=float(balance),
-        entry_price=float(data.get("entry_price") or 0),
-        side=str(data.get("side") or "LONG"),
-        stop_price=float(data["stop_price"]) if data.get("stop_price") else None,
-        atr_pct=float(data["atr_pct"]) if data.get("atr_pct") else None,
-        risk_pct=float(data["risk_pct"]) if data.get("risk_pct") else None,
+        entry_price=inputs["entry_price"],
+        side=side,
+        stop_price=inputs.get("stop_price"),
+        atr_pct=inputs.get("atr_pct"),
+        risk_pct=inputs.get("risk_pct"),
         max_exchange_leverage=max_exch_lev,
         preset_name=data.get("preset"),
         open_positions=open_positions,
