@@ -2,6 +2,10 @@
 
 <img src="./docs/assets/hero-banner.svg" width="100%" alt="Aether Quant Studio · 苍穹量枢" />
 
+**[工作台更新与 Linux 部署指南：简洁交易、AI 仓位隔离、09:00 Gmail 市场简报](./docs/MARKET_BRIEF.md)**
+
+实盘 AI 默认无可操作合约。升级或重启后，交易所已有仓位与挂单保留，请人工核对。急停不是全账户清仓。
+
 <br />
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
@@ -10,7 +14,7 @@
 [![Alpha Models](https://img.shields.io/badge/Alpha%20Models-12%20Strategies-6366F1?style=flat-square)](#-12-套机构级阿尔法策略矩阵)
 [![System-One Gate](https://img.shields.io/badge/Risk%20Gate-TypeSafe%20Jev-0EA5E9?style=flat-square)](#-卡尼曼快慢双系统协同决策架构)
 [![Obsidian Vault](https://img.shields.io/badge/Neural%20Brain-Obsidian%20MOC-8B5CF6?style=flat-square)](#-obsidian-双链知识大脑与行为金融学雷达)
-[![Tests](https://img.shields.io/badge/Tests-351%20Passed-10B981?style=flat-square)](#-自动化测试与质量保障)
+[![Tests](https://img.shields.io/badge/Tests-362%20Passed-10B981?style=flat-square)](#-自动化测试与质量保障)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](./LICENSE)
 
 <p align="center">
@@ -64,9 +68,13 @@
 ### 交互与视觉体验工程亮点
 
 1. **双核风控中枢顶栏（Cockpit Header）**
-   - 顶栏正中常驻 **`🚨 紧急急停 (Kill Switch)`**、**`● 熔断与实盘对账指示器`**、**`🧠 Jev 风控门禁开关`** 与 **`自动交易主控`**，任何极端行情下 1 次点击即可完成撤单锁仓。
+   - 顶栏提供紧急急停；专业版另有熔断、实盘对账、Jev 风控与自动交易主控。
 2. **专业级多维图层视窗（ECharts Quantitative Canvas）**
-   - 支持 `1m / 5m / 15m / 1h / 4h / 1d / 1w` 七档周期无缝切换，内置 **单币精析**、**多持仓同屏矩阵**、**账户净值权益曲线** 与 **全市场多币动能热力图** 四大主视图。
+   - 零门槛 **简洁模式 / 专业版双界面**，配备可自由拖拽的弹性分栏布局（`看图 / 均衡 / 对半 / 放大面板` + 下单栏一键收起）、顶栏持仓快切药丸、右侧「管理持仓 / 加仓开新仓」驾驶舱、部分平仓与在线调整止盈止损（支持 `closePosition=true` 直显币安 App 持仓卡片）、毛玻璃「闪电精准开仓」弹窗（支持全仓/逐仓切换与自定义杠杆）。
+   - 首页与 `.html` 强制 `no-store` 防缓存头，静态 `.css/.js` 强制 `no-cache, must-revalidate` + 版本号校验，彻底避免前端样式/脚本旧缓存残留。
+   - **个人交易习惯画像引擎 (`habit_profiler.py`)**：自动基于历史真实成交与持仓动态校准 AI 波段止盈/防守位，并修复空单保盈线误标止盈的问题。
+   - **市场简报与 2H 机会扫描**：内置 09:00 Gmail 市场简报与盘中放量确认提醒（只读独立服务），支持 2H 波段、高位滞涨做空（`OVEREXTENDED_SHORT`）、底部埋伏/顶部做空反转信号识别与禁用盲目左侧接飞刀。
+   - 支持 `1m / 5m / 15m / 1h / 2h / 4h / 1d / 1w` 八档周期无缝切换，内置 **单币精析**、**多持仓同屏矩阵**、**账户净值权益曲线** 与 **全市场多币动能热力图** 四大主视图。
    - 支持自由叠加：我的开仓均价线、动态止损/止盈线、支撑压力位、`EMA9/21/55`、`BOLL 布林带`、`VWAP 机构均价线`、**密集成交区（Volume Profile Zones）** 与 **趋势高低点（Swing Points）**；副图支持 `VOL / MACD / RSI` 一键切换，左侧工具轨提供趋势线、水平线、多空盈亏标尺测量与图上点选 GTC 限价挂单。
 3. **`Ctrl + K` 极客命令面板与键盘流操控**
    - 无需层层翻找菜单，按下 `Ctrl + K`（或 `?`）即可呼出全局命令中心：输入任意字母模糊检索合约标的（如输入 `sol` 秒切 `SOLUSDT`）、秒切 K 线周期、直达回测工作台或导出复盘战报。
@@ -152,8 +160,8 @@ $$
 | **L5** | `LIVE`（标准实盘） | ✅ 实时接入 | ✅ 完整运行 | 🔥 **全功能风控发单** | 在六重硬风控门禁与双向对账守护下执行自动化或半自动化实盘交易 |
 
 **六重全天候安全护城河**：
-1. **常驻一键急停（Emergency Kill Switch）**：支持 `仅撤单锁死` 或 `撤单 + 全仓市价清平` 两种紧急制动模式。
-2. **实盘双向对账引擎（Position Reconciliation）**：定时比对本地持仓缓存、止损保护单与币安真实仓位，发现裸奔无止损仓位立即告警并可一键对齐。
+1. **紧急急停（Emergency Kill Switch）**：停止开仓，可选择仅尝试平掉本进程核验通过的 AI 仓。手动仓、未知仓和未知订单保留。
+2. **实盘对账（Position Reconciliation）**：只对策略记录与相应交易所持仓进行对账，手动仓不作为漏记的 AI 仓。
 3. **行情新鲜度熔断器（Data Staleness Circuit Breaker）**：当 WebSocket 断流或行情时间戳滞后超过安全阈值，自动触发通讯熔断暂停开仓，网络恢复后自愈。
 4. **日内最大亏损硬熔断**：基于自然日已实现净盈亏（计入开平仓双边佣金）动态守门。
 5. **同标的冷却锁与连亏冷静期**：止损平仓后自动进入标的级冷却期；连续止损达阈值自动进入全局冷静期，从代码层面根治“上头报复性频繁开单”。
@@ -249,15 +257,16 @@ aether-quant-studio/
 │       └── server_supervisor.py        #   本地 8800 端口服务异常自愈守护进程
 │
 ├── static/                             # 🎨 零构建模块化现代 Web 前端
-│   ├── index.html                      # 纯净语义化终端主骨架（v3.0 极简 4 大聚焦工作区切换）
-│   ├── css/                            # 01-base-and-tokens ~ 07-v3-workspace 七大样式模块
-│   ├── js/                             # 01-core-i18n-theme ~ 07-v3-workspace 七大脚本模块
+│   ├── index.html                      # 纯净语义化终端主骨架（简洁交易 / 专业版双模式切换）
+│   ├── css/                            # 01-base-and-tokens ~ 09-market-brief 九大样式模块
+│   ├── js/                             # 01-core-i18n-theme ~ 09-market-brief 九大脚本模块
 │   └── icons/                          # 站点 Favicon 与托盘状态图标
 │
-├── scripts/                            # 🛠️ 离线交易分析、每日复盘生成、批量回测与桌面启动器脚本
+├── deploy/                             # Linux systemd 市场简报服务单元与配置模板
+├── scripts/                            # 🛠️ 离线交易分析、市场简报推送、反向隧道与桌面启动器脚本
 ├── tools/binance_square/               # Node.js 币安广场图文发布辅助工具集
-├── docs/                               # 架构技术文档、风险加固回归映射与高定 SVG 视觉资产
-└── tests/                              # 🧪 49 个 Python 测试模块 + 前端离线脚本（351 项单元、风控回归与 AST 校验）
+├── docs/                               # 架构技术文档（含 MARKET_BRIEF.md 部署指南）与 SVG 资产
+└── tests/                              # 🧪 59 个测试模块（共 362 项单元、路由契约与前端校验测试）
 ```
 
 ---
@@ -326,18 +335,22 @@ python app.py
 | | `GET /api/smart_money/{symbol}` | 获取大户持仓比、账户比、OI 变化与资金费率聪明钱综合评分 |
 | | `GET /api/market_rankings` | 查询全市场 USDT 永续合约 24h 涨幅榜、跌幅榜与成交额榜 |
 | | `GET /api/recommend` | 全市场多因子动态扫描推荐机会与匹配净值的仓位建议 |
+| | `GET /api/market-brief` | 只读获取市场资讯简报、多空机会候选与邮件投递心跳状态 |
 | | `GET /api/selector/regime` & `radar` | v3.0 BTC/ETH 大盘 Regime 定调与 5 维选币雷达接口 |
 | **交易与战报 (`routes_trading.py`)** | `POST /api/mode/switch` | 切换五级运行沙盒模式（`READONLY / SHADOW / PAPER / MICRO_LIVE / LIVE`） |
 | | `POST /api/chart_limit_order` | 提交图上点选确认的 GTC 限价开仓单（前置硬风控校验） |
-| | `GET /api/rank_preview` & `POST /api/rank_one_click` | 闪电开仓保证金/强平价预演与一键带止盈止损开仓 |
+| | `POST /api/close` & `GET/POST /api/position/protection` & `GET /api/positions/protections` | 全平/部分平仓、批量与单币在线查询/替换/撤销止盈止损保护单 |
+| | `GET /api/limit/recommend` & `POST /api/limit/order` & `GET /api/limit/open_orders` & `POST /api/limit/cancel` | AI 限价挂单点位推荐、下单、未成交查询与撤单 |
+| | `GET /api/rank_preview` & `POST /api/rank_one_click` | 闪电开仓保证金/强平价预演与一键下单（支持全仓/逐仓与可选止盈止损） |
 | | `GET /api/trades` & `GET /api/daily_report` | 多时间窗成交明细聚合查询与 AI 每日战报生成 |
 | | `GET /api/export_trades` / `_html` / `_md` | 导出 CSV 账单、带 K 线买卖点的交互式 HTML 图表与 Markdown 复盘总结 |
-| **风控与对账 (`routes_risk.py`)** | `POST /api/risk/emergency_kill` | **一键紧急急停**（支持仅撤单锁定或撤单+全仓市价清平） |
+| **风控与对账 (`routes_risk.py`)** | `POST /api/risk/emergency_kill` | **急停**（停止开仓，可选仅退出可验证的 AI 仓） |
 | | `GET /api/risk/portfolio_heat` & `POST /api/risk/calc_plan` & `apply_preset` | v3.0 组合止损热力仪表盘、以损定仓 R 计算器与 3 档预设热切换 |
 | | `GET /api/risk/reconciliation` & `POST /api/risk/reconcile_now` | 查看或立即触发本地状态与币安实盘仓位双向对账 |
 | | `GET /api/execution_events` & `POST /api/execution_diagnostics/test` | 执行诊断事件流查询与交易所 API 延迟/最小下单量自检 |
 | | `GET /api/decisions/snapshots` | 查询开仓放行与拦截现场黑匣子快照记录 |
-| **双核智能体 (`routes_ai.py`)** | `GET /api/typesafe/status` & `POST /api/typesafe/toggle` | 查看与切换 TypeSafe Jev (System One) 决策审查模式 |
+| **双核智能体 (`routes_ai.py`)** | `GET /api/ai/habit_profile` | 获取基于真实成交与持仓动态校准的个人交易习惯与波段止盈画像 |
+| | `GET /api/typesafe/status` & `POST /api/typesafe/toggle` | 查看与切换 TypeSafe Jev (System One) 决策审查模式 |
 | | `POST /api/ai_test` & `POST /api/typesafe/test` | 在线无损测试 LLM / 绘图网关与 Jev 引擎连通性及延迟 |
 | **回测自进化 (`routes_strategies.py`)** | `GET /api/strategies/candidates` | 获取全部 12 套候选量化策略元数据、默认参数与寻优边界 |
 | | `POST /api/strategies/backtest` | 在指定标的与历史周期上执行带真实手续费损耗的仿真回测 |
@@ -356,7 +369,7 @@ python app.py
 
 ## 🧪 自动化测试与质量保障
 
-仓库配备了覆盖配置归一化、执行层硬风控门禁、传输层模拟隔离、API 幂等重放保护、断线/重启状态对账、策略回测自进化、Obsidian 编译器与前端离线容错的 **49 个 Python 测试模块（351 项 pytest 用例）+ 前端离线测试脚本**（风险场景映射详见 [`docs/BINANCE_RISK_REPORT_COVERAGE.md`](./docs/BINANCE_RISK_REPORT_COVERAGE.md)）：
+仓库配备了覆盖配置归一化、执行层硬风控门禁、手动/AI 仓位边界隔离、限价单与闪电开仓校验、个人习惯画像引擎、部分平仓与保护单替换、市场简报推送、2H 波段/高位滞涨做空检测、长短线双轨状态机、策略回测自进化、Obsidian 编译器、前端静态防缓存头与 JavaScript 语法校验的 **59 个测试文件（362 项测试用例）**：
 
 ```bash
 # 安装测试依赖并运行全量回归套件
@@ -373,6 +386,16 @@ node tests/order_frontend_offline.mjs
 - **开平仓并发互斥与持久化幂等**：落地标的级并发互斥、`newClientOrderId` 跟踪、SQLite 持久化 `Idempotency-Key` 重放保护（本地前置校验/风控否决即时释放占位，历史已完成记录按保留期自动清理）及重启状态对账恢复。
 - **配置热更新与路由安全边界**：`/api/config` 禁止绕过 `/api/mode/switch` 直接篡改实盘/模拟开关并修复清空代理落盘同步；`/api/rank_one_click` 与 `/api/auto_trade` 补齐严格入参校验与只读/急停门禁；紧急急停同步强制运行中网格进入收尾态并撤清全部开仓挂单。
 - **本机默认隔离与远程鉴权**：服务默认仅绑定 `127.0.0.1`，跨站 `Origin` 默认拒绝；需远程访问时通过环境变量 `AETHER_BIND_HOST` 与 `AETHER_WORKBENCH_PASSWORD` 显式开启认证。
+
+---
+
+## 📝 近期迭代变更摘要（2026-12）
+
+- **市场简报与仓位边界**：上线只读 `GET /api/market-brief`、09:00 Gmail 简报及盘中放量确认提醒（独立 `aether-brief.service`）；建立手动仓与 AI 仓位隔离边界，默认实盘 AI 允许列表为空。
+- **开仓机制与全仓/逐仓**：前后端默认切为全仓（`CROSSED`）并支持按单切换；手动单放开杠杆（`1×~125×` 校验）、滑点容忍 `0.3% → 1.5%`、止盈止损改为选填、允许同币种手动加仓；修复实盘自定义保证金被 `+2%` 缓冲与 `ROUND_UP` 误拒的问题。
+- **闪电开仓弹窗重构与防缓存**：补齐 `.quick-order-*` 全套毛玻璃居中模态窗与深/浅双主题样式，修复低价币强平价显示精度与提交后按钮文案；首页 `/` 启用 `no-store`，`/static` CSS/JS 启用 `no-cache, must-revalidate`。
+- **持仓驾驶舱与专业版同步**：新增弹性拖拽分栏、顶栏持仓快切药丸、右侧「管理持仓 / 加仓开新仓」面板、部分平仓、在线替换/撤销止盈止损（默认 `closePosition=true` 直显币安 App 持仓卡片），并将筛选、保护徽章与快捷芯片同步至专业版。
+- **个人习惯画像与 2H 机会引擎**：新增 `habit_profiler.py` 按真实历史成交与持仓动态校准 AI 波段止盈/防守位；新增 `2H` 周期、高位滞涨做空（`OVEREXTENDED_SHORT`）与禁止盲目左侧接飞刀过滤。
 
 ---
 

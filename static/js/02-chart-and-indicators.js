@@ -3,13 +3,13 @@ const chartLineSettings = {
   entry: true,
   stop: true,
   takeProfit: true,
-  levels: true,
+  levels: false,
   ema: true,
   boll: false,
-  tradeMarkers: true,
+  tradeMarkers: false,
   vwap: false,
-  denseZones: true,
-  swingPoints: true
+  denseZones: false,
+  swingPoints: false
 };
 const CHART_LINE_COLORS = {
   entry: '#38bdf8',
@@ -29,10 +29,15 @@ const CHART_LINE_COLORS = {
 };
 function initChartLineSettings() {
   try {
-    const saved = JSON.parse(localStorage.getItem('quant_chart_lines') || '{}');
-    Object.keys(chartLineSettings).forEach(key => {
-      if (typeof saved[key] === 'boolean') chartLineSettings[key] = saved[key];
-    });
+    if (!localStorage.getItem('quant_chart_lines_v2')) {
+      localStorage.setItem('quant_chart_lines', JSON.stringify(chartLineSettings));
+      localStorage.setItem('quant_chart_lines_v2', '1');
+    } else {
+      const saved = JSON.parse(localStorage.getItem('quant_chart_lines') || '{}');
+      Object.keys(chartLineSettings).forEach(key => {
+        if (typeof saved[key] === 'boolean') chartLineSettings[key] = saved[key];
+      });
+    }
   } catch (e) {}
   document.querySelectorAll('[data-chart-line]').forEach(input => {
     input.checked = chartLineSettings[input.dataset.chartLine] !== false;
@@ -62,12 +67,14 @@ function renderChartInfoPanel() {
   const close = Number(latest[1]);
   const prevClose = Number(previous?.[1]);
   const change = Number.isFinite(prevClose) && prevClose ? (close - prevClose) / prevClose * 100 : null;
-  const ind = lastIndicators || {};
+  const ind = (typeof lastIndicatorsSymbol === 'undefined' || !lastIndicatorsSymbol || lastIndicatorsSymbol === currentSymbol)
+    ? (lastIndicators || {})
+    : {};
   const ai = lastAiSymbol === currentSymbol ? lastAiPayload : null;
   const bias = ind.htf_trend > 0 ? tr('long') : ind.htf_trend < 0 ? tr('short') : tr('neutral');
   const plan = ai?.entry_plan || {};
   const planText = plan.entry_price ? `${tr('suggestedEntry')}: ${chartPanelValue(plan.entry_price)} ? ${tr('aiStop')}: ${chartPanelValue(plan.stop_loss)} ? ${tr('aiTp1')}: ${chartPanelValue(plan.tp1)}` : tr('chartNoData');
-  panel.innerHTML = `<div class="chart-info-head"><div><div class="chart-info-title">${tr('chartInfoTitle')} ? ${currentSymbol || '--'}</div><div class="chart-info-subtitle">${tr(`timeframe${document.getElementById('interval-select')?.value || '5m'}`)}</div></div><div class="chart-info-subtitle">${tr('candleCount')}: ${kSeries.length}</div></div><div class="chart-info-grid"><div class="chart-info-card"><div class="k">${tr('open')}</div><div class="v">${chartPanelValue(latest[0])}</div></div><div class="chart-info-card"><div class="k">${tr('high')}</div><div class="v">${chartPanelValue(latest[3])}</div></div><div class="chart-info-card"><div class="k">${tr('low')}</div><div class="v">${chartPanelValue(latest[2])}</div></div><div class="chart-info-card"><div class="k">${tr('close')}</div><div class="v ${change >= 0 ? 'up' : 'down'}">${chartPanelValue(latest[1])}</div></div><div class="chart-info-card"><div class="k">${tr('volume')}</div><div class="v">${chartPanelValue(Math.abs(kVols[kVols.length - 1]), 2)}</div></div><div class="chart-info-card"><div class="k">${tr('trendBias')}</div><div class="v">${bias}</div></div><div class="chart-info-card"><div class="k">RSI</div><div class="v">${chartPanelValue(ind.rsi, 2)}</div></div><div class="chart-info-card"><div class="k">${tr('signalScore')}</div><div class="v">${chartPanelValue(ind.score, 2)}</div></div></div><div class="chart-info-note">${planText}</div>`;
+  panel.innerHTML = `<div class="chart-info-head"><div><div class="chart-info-title">${tr('chartInfoTitle')} ? ${currentSymbol || '--'}</div><div class="chart-info-subtitle">${tr(`timeframe${document.getElementById('interval-select')?.value || '2h'}`)}</div></div><div class="chart-info-subtitle">${tr('candleCount')}: ${kSeries.length}</div></div><div class="chart-info-grid"><div class="chart-info-card"><div class="k">${tr('open')}</div><div class="v">${chartPanelValue(latest[0])}</div></div><div class="chart-info-card"><div class="k">${tr('high')}</div><div class="v">${chartPanelValue(latest[3])}</div></div><div class="chart-info-card"><div class="k">${tr('low')}</div><div class="v">${chartPanelValue(latest[2])}</div></div><div class="chart-info-card"><div class="k">${tr('close')}</div><div class="v ${change >= 0 ? 'up' : 'down'}">${chartPanelValue(latest[1])}</div></div><div class="chart-info-card"><div class="k">${tr('volume')}</div><div class="v">${chartPanelValue(Math.abs(kVols[kVols.length - 1]), 2)}</div></div><div class="chart-info-card"><div class="k">${tr('trendBias')}</div><div class="v">${bias}</div></div><div class="chart-info-card"><div class="k">RSI</div><div class="v">${chartPanelValue(ind.rsi, 2)}</div></div><div class="chart-info-card"><div class="k">${tr('signalScore')}</div><div class="v">${chartPanelValue(ind.score, 2)}</div></div></div><div class="chart-info-note">${planText}</div>`;
 }
 function renderChartDataPanel() {
   const panel = document.getElementById('chart-data-panel');
@@ -83,7 +90,7 @@ function renderChartDataPanel() {
 }
 
 function syncChartTimeframeButtons() {
-  const interval = document.getElementById('interval-select')?.value || '5m';
+  const interval = document.getElementById('interval-select')?.value || '2h';
   document.querySelectorAll('[data-chart-interval]').forEach(button => {
     button.classList.toggle('active', button.dataset.chartInterval === interval);
   });
@@ -137,7 +144,24 @@ function lineNumber(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? parseFloat(n.toPrecision(8)) : null;
 }
+function formatAxisPrice(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '';
+  if (n >= 1000) return n.toFixed(2);
+  if (n >= 100) return parseFloat(n.toFixed(2)).toString();
+  if (n >= 1) return parseFloat(n.toFixed(3)).toString();
+  return parseFloat(n.toPrecision(4)).toString();
+}
+function formatAxisVol(value) {
+  const n = Math.abs(Number(value));
+  if (!Number.isFinite(n)) return '';
+  if (n >= 1e9) return (n / 1e9).toFixed(2).replace(/\.?0+$/, '') + 'B';
+  if (n >= 1e6) return (n / 1e6).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
+  return n >= 10 ? Math.round(n).toString() : parseFloat(n.toFixed(1)).toString();
+}
 function chartDenseVolumeAreas() {
+  if (document.body.classList.contains('ui-simple-mode')) return [];
   if (!chartLineSettings.denseZones || kSeries.length < 20 || kTimes.length < 2) return [];
   const rows = kSeries.map((row, index) => ({ row, volume: Math.abs(Number(kVols[index] || 0)) }))
     .filter(item => Array.isArray(item.row) && item.volume > 0);
@@ -163,15 +187,24 @@ function chartDenseVolumeAreas() {
   return selected.map(bin => {
     const low = minPrice + Math.max(0, bin.index - 0.7) * step;
     const high = minPrice + Math.min(binCount, bin.index + 1.7) * step;
-    return {
-      name: tr('denseVolumeZones'),
-      itemStyle: { color: CHART_LINE_COLORS.denseZone, opacity: 0.11 },
-      label: { show: true, position: 'insideLeft', color: CHART_LINE_COLORS.denseZone, fontSize: 10, formatter: tr('denseVolumeZones') },
-      data: [[{ xAxis: kTimes[0], yAxis: low }, { xAxis: kTimes[kTimes.length - 1], yAxis: high }]]
-    };
-  });
+    if (!Number.isFinite(low) || !Number.isFinite(high)) return null;
+    return [
+      {
+        name: tr('denseVolumeZones'),
+        xAxis: 0,
+        yAxis: low,
+        itemStyle: { color: CHART_LINE_COLORS.denseZone, opacity: 0.11 },
+        label: { show: true, position: 'insideLeft', color: CHART_LINE_COLORS.denseZone, fontSize: 10, formatter: tr('denseVolumeZones') }
+      },
+      {
+        xAxis: kTimes.length - 1,
+        yAxis: high
+      }
+    ];
+  }).filter(Boolean);
 }
 function chartSwingPoints() {
+  if (document.body.classList.contains('ui-simple-mode')) return [];
   const points = [];
   if (chartLineSettings.swingPoints && kSeries.length >= 7 && kTimes.length >= 7) {
     const radius = 2;
@@ -182,11 +215,11 @@ function chartSwingPoints() {
       const right = kSeries.slice(i + 1, i + radius + 1).map(row => Number(row[3]));
       const lowLeft = kSeries.slice(i - radius, i).map(row => Number(row[2]));
       const lowRight = kSeries.slice(i + 1, i + radius + 1).map(row => Number(row[2]));
-      if (high >= Math.max(...left, ...right) && high > Math.min(...left, ...right)) {
-        points.push({ name: tr('swingHigh'), coord: [kTimes[i], high], value: 'H', symbol: 'circle', symbolSize: 8, itemStyle: { color: CHART_LINE_COLORS.swingHigh }, label: { show: true, position: 'top', color: CHART_LINE_COLORS.swingHigh, fontSize: 10, formatter: 'H' } });
+      if (Number.isFinite(high) && high >= Math.max(...left, ...right) && high > Math.min(...left, ...right)) {
+        points.push({ name: tr('swingHigh'), coord: [i, high], value: 'H', symbol: 'circle', symbolSize: 7, itemStyle: { color: CHART_LINE_COLORS.swingHigh }, label: { show: true, position: 'top', color: CHART_LINE_COLORS.swingHigh, fontSize: 10, formatter: 'H' } });
       }
-      if (low <= Math.min(...lowLeft, ...lowRight) && low < Math.max(...lowLeft, ...lowRight)) {
-        points.push({ name: tr('swingLow'), coord: [kTimes[i], low], value: 'L', symbol: 'circle', symbolSize: 8, itemStyle: { color: CHART_LINE_COLORS.swingLow }, label: { show: true, position: 'bottom', color: CHART_LINE_COLORS.swingLow, fontSize: 10, formatter: 'L' } });
+      if (Number.isFinite(low) && low <= Math.min(...lowLeft, ...lowRight) && low < Math.max(...lowLeft, ...lowRight)) {
+        points.push({ name: tr('swingLow'), coord: [i, low], value: 'L', symbol: 'circle', symbolSize: 7, itemStyle: { color: CHART_LINE_COLORS.swingLow }, label: { show: true, position: 'bottom', color: CHART_LINE_COLORS.swingLow, fontSize: 10, formatter: 'L' } });
       }
     }
   }
@@ -195,16 +228,17 @@ function chartSwingPoints() {
     lastTradesLog.filter(t => t.symbol === sym).forEach(t => {
       const isBuy = String(t.side || '').toUpperCase().includes('LONG') || String(t.side || '').toUpperCase().includes('BUY');
       const timeStr = String(t.time || '');
-      let idx = kTimes.findIndex(tm => timeStr && tm.slice(0, 5) === timeStr.slice(0, 5));
+      let idx = kTimes.findIndex(tm => timeStr && tm.slice(-5) === timeStr.slice(0, 5));
       if (idx < 0) idx = kTimes.length - 1;
       const refCandle = kSeries[idx] || [0, 0, 0, 0];
       const pr = Number(t.price || t.entry_price || t.exit_price || refCandle[isBuy ? 2 : 3]);
+      if (!Number.isFinite(pr) || pr <= 0) return;
       points.push({
         name: isBuy ? '买入' : '卖出',
-        coord: [kTimes[idx], pr],
+        coord: [idx, pr],
         symbol: isBuy ? 'triangle' : 'pin',
         symbolRotate: isBuy ? 0 : 180,
-        symbolSize: 13,
+        symbolSize: 12,
         itemStyle: { color: isBuy ? '#10b981' : '#ef4444' },
         label: {
           show: true,
@@ -222,21 +256,32 @@ function chartAnnotations() {
   return { markArea: { silent: true, z: 0, data: chartDenseVolumeAreas() }, markPoint: { silent: true, data: chartSwingPoints() } };
 }
 function chartLineExtent() {
-  const values = [];
-  (kSeries || []).forEach(row => {
-    if (Array.isArray(row)) row.slice(0, 4).forEach(value => {
-      const number = lineNumber(value);
-      if (number !== null) values.push(number);
-    });
-  });
+  const levelValues = [];
   chartLineLevels().forEach(line => {
     const number = lineNumber(line.yAxis);
-    if (number !== null) values.push(number);
+    if (number !== null) levelValues.push(number);
   });
-  if (!values.length) return {};
-  const min = Math.min(...values), max = Math.max(...values);
-  const pad = Math.max((max - min) * 0.08, max * 0.0025);
-  return { min: Math.max(0, min - pad), max: max + pad };
+  return {
+    scale: true,
+    min: v => {
+      const rawSpan = (v.max - v.min) || Math.abs(v.max) * 0.01 || 1;
+      const limit = Math.max(rawSpan * 0.5, Math.abs(v.max) * 0.025);
+      const nearby = levelValues.filter(val => val >= v.min - limit && val <= v.max + limit);
+      const baseMin = nearby.length ? Math.min(v.min, ...nearby) : v.min;
+      const baseMax = nearby.length ? Math.max(v.max, ...nearby) : v.max;
+      const span = (baseMax - baseMin) || Math.abs(baseMax) * 0.01 || 1;
+      return Math.max(0, baseMin - span * 0.06);
+    },
+    max: v => {
+      const rawSpan = (v.max - v.min) || Math.abs(v.max) * 0.01 || 1;
+      const limit = Math.max(rawSpan * 0.5, Math.abs(v.max) * 0.025);
+      const nearby = levelValues.filter(val => val >= v.min - limit && val <= v.max + limit);
+      const baseMin = nearby.length ? Math.min(v.min, ...nearby) : v.min;
+      const baseMax = nearby.length ? Math.max(v.max, ...nearby) : v.max;
+      const span = (baseMax - baseMin) || Math.abs(baseMax) * 0.01 || 1;
+      return baseMax + span * 0.06;
+    }
+  };
 }
 function chartLineLevels() {
   const lines = [];
@@ -276,22 +321,38 @@ function chartLineLevels() {
   const activePlan = validPlan(plan);
   if (position) {
     add('entry', position.entry_price, tr('entryLine'), CHART_LINE_COLORS.entry);
+    const livePx = lineNumber(position.mark_price) ?? lineNumber(ai?.price);
+    const entryPx = lineNumber(position.entry_price);
+    const isLongPos = position.side === 'LONG';
     const rawStop = advice.trailing_stop ?? advice.stop_loss ?? advice.sl ?? position.stop_loss ?? position.stop_price;
-    let stop = validPositionStop(rawStop, position);
-    if (stop === null) {
-      const live = lineNumber(position.mark_price);
-      const entry = lineNumber(position.entry_price);
-      const atr = lineNumber(ai?.atr);
-      if (entry !== null && atr !== null) {
-        const reference = live !== null ? live : entry;
-        stop = position.side === 'LONG'
-          ? Math.min(entry - atr * 0.75, reference - atr * 0.75)
-          : Math.max(entry + atr * 0.75, reference + atr * 0.75);
+    const rawStopNum = lineNumber(rawStop);
+    const inProfitProtect = rawStopNum !== null && entryPx !== null && livePx !== null && (
+      isLongPos ? (rawStopNum > entryPx && rawStopNum < livePx) : (rawStopNum < entryPx && rawStopNum > livePx)
+    );
+    if (inProfitProtect) {
+      add('stop', rawStopNum, '保盈保护线', '#f59e0b', 'dashed');
+    } else {
+      let stop = validPositionStop(rawStop, position);
+      if (stop === null) {
+        const atr = lineNumber(ai?.atr);
+        if (entryPx !== null && atr !== null) {
+          const reference = livePx !== null ? livePx : entryPx;
+          stop = isLongPos
+            ? Math.min(entryPx - atr * 1.5, reference - atr * 1.5)
+            : Math.max(entryPx + atr * 1.5, reference + atr * 1.5);
+        }
       }
+      add('stop', stop, tr('stopLine'), CHART_LINE_COLORS.stop, 'dashed');
     }
-    add('stop', stop, tr('stopLine'), CHART_LINE_COLORS.stop, 'dashed');
     if (chartLineSettings.takeProfit && advice.scaled_tp?.length) {
-      advice.scaled_tp.forEach((target, index) => add('takeProfit', target.price, `${tr('takeProfitLines')} ${index + 1}`, CHART_LINE_COLORS.takeProfit, 'dotted'));
+      advice.scaled_tp.forEach((target, index) => {
+        const tpNum = lineNumber(target.price);
+        if (tpNum === null) return;
+        // 严格过滤非盈利前方的止盈线，避免空单在现价上方画出止盈线
+        if (livePx !== null && ((isLongPos && tpNum <= livePx) || (!isLongPos && tpNum >= livePx))) return;
+        const lbl = target.label || `${tr('takeProfitLines')} ${index + 1}`;
+        add('takeProfit', tpNum, lbl, CHART_LINE_COLORS.takeProfit, 'dotted');
+      });
     }
   } else if (activePlan) {
     add('entry', activePlan.entry_price, tr('aiEntry'), CHART_LINE_COLORS.entry);
@@ -299,11 +360,16 @@ function chartLineLevels() {
     add('entry', activePlan.entry_high, `${tr('entryZone')} ${tr('high')}`, CHART_LINE_COLORS.entry, 'dotted');
     add('stop', activePlan.stop_loss, tr('aiStop'), CHART_LINE_COLORS.stop, 'dashed');
     if (chartLineSettings.takeProfit) {
-      add('takeProfit', activePlan.tp1, tr('aiTp1'), CHART_LINE_COLORS.takeProfit, 'dotted');
-      add('takeProfit', activePlan.tp2, tr('aiTp2'), CHART_LINE_COLORS.takeProfit, 'dotted');
+      add('takeProfit', activePlan.tp1, activePlan.tp1_pct ? `${tr('aiTp1')} (+${activePlan.tp1_pct}%)` : tr('aiTp1'), CHART_LINE_COLORS.takeProfit, 'dotted');
+      add('takeProfit', activePlan.tp2, activePlan.tp2_pct ? `${tr('aiTp2')} (+${activePlan.tp2_pct}%)` : tr('aiTp2'), CHART_LINE_COLORS.takeProfit, 'dotted');
+      if (lineNumber(activePlan.tp3) !== null) {
+        add('takeProfit', activePlan.tp3, activePlan.tp3_pct ? `目标3 (+${activePlan.tp3_pct}%)` : '目标3', CHART_LINE_COLORS.takeProfit, 'dotted');
+      }
     }
   }
-  const ind = lastIndicators || {};
+  const ind = (typeof lastIndicatorsSymbol === 'undefined' || !lastIndicatorsSymbol || lastIndicatorsSymbol === currentSymbol)
+    ? (lastIndicators || {})
+    : {};
   const supports = ai?.supports?.length ? ai.supports : [ind.sr_support];
   const resistances = ai?.resistances?.length ? ai.resistances : [ind.sr_resistance];
   if (chartLineSettings.levels) {
@@ -402,11 +468,11 @@ function chartMarkLine() {
       show: true,
       position: 'insideEndTop',
       fontSize: 10,
-      formatter: params => `${params.name} ${lineNumber(params.value) ?? params.value}`,
+      formatter: params => `${params.name}: ${formatAxisPrice(params.value) || params.value}`,
       color: THEMES[currentTheme].text0,
       backgroundColor: 'rgba(10,14,23,.82)',
-      padding: [2, 4],
-      borderRadius: 2
+      padding: [2, 5],
+      borderRadius: 3
     },
     data: chartLineLevels()
   };
@@ -643,9 +709,11 @@ function initChart() {
     if (chartEl && !chartEl._roBound) {
       chartEl._roBound = true;
       const ro = new ResizeObserver(() => {
-        if (chart && typeof chart.resize === 'function') {
-          chart.resize();
-        }
+        requestAnimationFrame(() => {
+          if (chart && typeof chart.resize === 'function') {
+            chart.resize();
+          }
+        });
       });
       ro.observe(chartEl);
     }
@@ -658,8 +726,8 @@ function initChart() {
         const p = params.filter(x => x.seriesType === 'candlestick')[0];
         if (!p) return '';
         const d = p.data;
-        const volP = params.filter(x => x.seriesType === 'bar')[0];
-        const vol = volP ? volP.data : '-';
+        const rawVol = (kVols && kVols[p.dataIndex] !== undefined) ? Math.abs(Number(kVols[p.dataIndex])) : NaN;
+        const vol = Number.isFinite(rawVol) ? formatAxisVol(rawVol) : '-';
         const dir = d[1] >= d[0] ? '▲' : '▼';
         const col = d[1] >= d[0] ? '#10b981' : '#ef4444';
         const fmt = v => Number(v).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
@@ -683,21 +751,44 @@ function initChart() {
       } },
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
     grid: [
-      { left: 60, right: 16, top: 12, height: '68%' },
-      { left: 60, right: 16, top: '82%', height: '14%' }
+      { left: 10, right: 68, top: 44, bottom: '28%' },
+      { left: 10, right: 68, top: '76%', bottom: 24 }
     ],
     xAxis: [
-      { type: 'category', data: [], gridIndex: 0, axisLine: { lineStyle: { color: THEMES[currentTheme].border } }, axisLabel: { fontSize: 9, color: THEMES[currentTheme].text2 }, splitLine: { show: false } },
-      { type: 'category', data: [], gridIndex: 1, axisLine: { lineStyle: { color: THEMES[currentTheme].border } }, axisLabel: { show: false }, splitLine: { show: false } }
+      { type: 'category', data: [], gridIndex: 0, axisLine: { lineStyle: { color: THEMES[currentTheme].border } }, axisLabel: { show: false }, splitLine: { show: false } },
+      { type: 'category', data: [], gridIndex: 1, axisLine: { lineStyle: { color: THEMES[currentTheme].border } }, axisLabel: { show: true, fontSize: 10, color: THEMES[currentTheme].text2, margin: 6 }, splitLine: { show: false } }
     ],
     yAxis: [
-      { scale: true, gridIndex: 0, splitLine: { lineStyle: { color: THEMES[currentTheme].bg2 } }, axisLabel: { fontSize: 9, color: THEMES[currentTheme].text2 } },
-      { scale: true, gridIndex: 1, splitLine: { show: false }, axisLabel: { fontSize: 9, color: THEMES[currentTheme].text2 } }
+      {
+        position: 'right',
+        scale: true,
+        splitNumber: 5,
+        gridIndex: 0,
+        min: v => {
+          const span = (v.max - v.min) || Math.abs(v.max) * 0.01 || 1;
+          return v.min - span * 0.06;
+        },
+        max: v => {
+          const span = (v.max - v.min) || Math.abs(v.max) * 0.01 || 1;
+          return v.max + span * 0.06;
+        },
+        splitLine: { lineStyle: { color: THEMES[currentTheme].bg2 } },
+        axisLabel: { fontSize: 10, color: THEMES[currentTheme].text2, formatter: formatAxisPrice }
+      },
+      {
+        position: 'right',
+        scale: false,
+        min: 0,
+        splitNumber: 2,
+        gridIndex: 1,
+        splitLine: { show: false },
+        axisLabel: { fontSize: 9, color: THEMES[currentTheme].text2, formatter: v => currentSubInd === 'vol' ? formatAxisVol(v) : Number(v).toFixed(2) }
+      }
     ],
     dataZoom: [{ type: 'inside', xAxisIndex: [0, 1], start: 65, end: 100 }],
     series: [
-      { type: 'candlestick', data: [], xAxisIndex: 0, yAxisIndex: 0, markArea: { silent: true, z: 0, data: [] }, markPoint: { silent: true, data: [] }, itemStyle: { color: '#10b981', color0: '#ef4444', borderColor: '#10b981', borderColor0: '#ef4444' } },
-      { type: 'bar', data: [], xAxisIndex: 1, yAxisIndex: 1, itemStyle: { color: p => p.data >= 0 ? 'rgba(16,185,129,.5)' : 'rgba(239,68,68,.5)' } }
+      { type: 'candlestick', data: [], xAxisIndex: 0, yAxisIndex: 0, markArea: { silent: true, z: 0, data: [] }, markPoint: { silent: true, data: [] }, itemStyle: { color: '#10b981', color0: '#f43f5e', borderColor: '#10b981', borderColor0: '#f43f5e' } },
+      { type: 'bar', data: [], xAxisIndex: 1, yAxisIndex: 1, itemStyle: { color: 'rgba(16,185,129,.5)' } }
     ]
   });
   chart.getZr().on('click', event => {
@@ -768,21 +859,37 @@ function initChart() {
   window.addEventListener('resize', () => chart.resize());
 }
 
+let klineLoadSeq = 0;
 async function loadKlines() {
   const symbol = document.getElementById('symbol-select')?.value || currentSymbol || 'BTCUSDT';
   if (!symbol) return;
-  const interval = document.getElementById('interval-select')?.value || '5m';
+  const interval = document.getElementById('interval-select')?.value || '2h';
   currentSymbol = symbol;
+  const seq = ++klineLoadSeq;
+  const state = document.getElementById('chart-load-state');
+  const active = () => seq === klineLoadSeq && currentSymbol === symbol &&
+    document.getElementById('interval-select')?.value === interval;
+  if (state && state.dataset.pair !== symbol + ':' + interval) {
+    state.textContent = `正在加载 ${symbol} · ${interval}…`;
+    state.hidden = false;
+  }
   try {
     const res = await fetch(`/api/klines/${symbol}?interval=${interval}&limit=200`);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
+    if (!active()) return;
+    if (!Array.isArray(data) || !data.length) throw new Error('行情为空');
     kSymbol = symbol;
     kOpenTimes = data.map(d => d.time);
-    kTimes = data.map(d => fmtTime(d.time));
+    kTimes = data.map(d => fmtTime(d.time, interval));
     kSeries = data.map(d => [d.open, d.close, d.low, d.high]);
-    kVols = data.map(d => d.close >= d.open ? d.volume : -d.volume);
+    kVols = data.map(d => Math.abs(Number(d.volume || 0)));
     renderChart();
     updateChartHeader(data);
+    if (state) {
+      state.hidden = true;
+      state.dataset.pair = symbol + ':' + interval;
+    }
     renderChartInfoPanel();
     renderChartDataPanel();
     if (data.length) flashPriceDisplay(symbol, data[data.length-1].close);
@@ -790,11 +897,20 @@ async function loadKlines() {
       loadObsidianStrategyMatch(symbol);
     }
     fetch(`/api/smart_money/${symbol}`)
-      .then(r => r.json()).then(renderSmartMoney).catch(e => console.debug('smart money', e));
-    fetch('/api/trades').then(r => r.json()).then(t => {
-      if (Array.isArray(t)) { lastTradesLog = t; }
-    }).catch(() => {});
-  } catch(e) { console.error(e); }
+      .then(r => r.ok ? r.json() : null)
+      .then(d => { if (d && currentSymbol === symbol) renderSmartMoney(d); })
+      .catch(e => console.debug('smart money', e));
+    fetch('/api/trades')
+      .then(r => r.ok ? r.json() : null)
+      .then(t => { if (Array.isArray(t)) { lastTradesLog = t; } })
+      .catch(() => {});
+  } catch(e) {
+    if (!active() || !state) return;
+    state.hidden = false;
+    state.dataset.pair = '';
+    state.textContent = `${symbol} · ${interval} 行情未更新，请检查合约代码或稍后刷新。`;
+    console.warn('loadKlines', e);
+  }
 }
 
 // ===== 高性能平滑数字滚动微动效引擎 (Smooth Number Ticker Engine) =====
@@ -854,6 +970,7 @@ function flashPriceDisplay(symbol, price) {
   const oldPrice = Number(el.dataset.lastPrice);
   if (Number.isFinite(num)) {
     el.dataset.lastPrice = num;
+    el.dataset.symbol = symbol;
     if (Number.isFinite(oldPrice) && oldPrice !== num) {
       el.classList.remove('price-flash-up', 'price-flash-down');
       void el.offsetWidth;
@@ -868,14 +985,23 @@ function flashPriceDisplay(symbol, price) {
   } else {
     el.textContent = `${symbol} ${price}`;
   }
+  if (typeof window.syncSimpleModeUI === 'function') window.syncSimpleModeUI();
 }
 
-function fmtTime(ms) {
-  return new Date(ms).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
+function fmtTime(ms, interval) {
+  const iv = interval || document.getElementById('interval-select')?.value || '2h';
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, '0');
+  const mmdd = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (iv === '1d' || iv === '1w') return mmdd;
+  if (iv === '1h' || iv === '2h' || iv === '4h') return `${mmdd} ${hhmm}`;
+  return hhmm;
 }
 
 function renderChart() {
   if (!chart) return;
+  if (!Array.isArray(kSeries) || !kSeries.length || !Array.isArray(kTimes) || !kTimes.length) return;
   const extent = chartLineExtent();
 
   const ema9 = calcEMA(kSeries, 9);
@@ -898,18 +1024,16 @@ function renderChart() {
         color: '#10b981',
         color0: '#f43f5e',
         borderColor: '#10b981',
-        borderColor0: '#f43f5e',
-        shadowBlur: 4,
-        shadowColor: 'rgba(0,0,0,0.45)'
+        borderColor0: '#f43f5e'
       }
     }
   ];
 
   if (chartLineSettings.ema) {
     seriesList.push(
-      { name: 'EMA9', type: 'line', data: ema9, xAxisIndex: 0, yAxisIndex: 0, smooth: true, showSymbol: false, lineStyle: { color: CHART_LINE_COLORS.ema9, width: 1.8, shadowBlur: 10, shadowColor: 'rgba(56, 189, 248, 0.45)' } },
-      { name: 'EMA21', type: 'line', data: ema21, xAxisIndex: 0, yAxisIndex: 0, smooth: true, showSymbol: false, lineStyle: { color: CHART_LINE_COLORS.ema21, width: 1.8, shadowBlur: 8, shadowColor: 'rgba(168, 85, 247, 0.4)' } },
-      { name: 'EMA55', type: 'line', data: ema55, xAxisIndex: 0, yAxisIndex: 0, smooth: true, showSymbol: false, lineStyle: { color: CHART_LINE_COLORS.ema55, width: 1.2, type: 'dashed' } }
+      { name: 'EMA9', type: 'line', data: ema9, xAxisIndex: 0, yAxisIndex: 0, smooth: true, showSymbol: false, lineStyle: { color: CHART_LINE_COLORS.ema9, width: 1.4 } },
+      { name: 'EMA21', type: 'line', data: ema21, xAxisIndex: 0, yAxisIndex: 0, smooth: true, showSymbol: false, lineStyle: { color: CHART_LINE_COLORS.ema21, width: 1.4 } },
+      { name: 'EMA55', type: 'line', data: ema55, xAxisIndex: 0, yAxisIndex: 0, smooth: true, showSymbol: false, lineStyle: { color: CHART_LINE_COLORS.ema55, width: 1.1, type: 'dashed' } }
     );
   }
 
@@ -943,7 +1067,7 @@ function renderChart() {
           color: p => p.data >= 0 ? new echarts.graphic.LinearGradient(0, 0, 0, 1, [{offset: 0, color: 'rgba(16,185,129,.9)'}, {offset: 1, color: 'rgba(16,185,129,.2)'}]) : new echarts.graphic.LinearGradient(0, 0, 0, 1, [{offset: 0, color: 'rgba(244,63,94,.2)'}, {offset: 1, color: 'rgba(244,63,94,.9)'}])
         }
       },
-      { name: 'DIF', type: 'line', data: macdData.dif, xAxisIndex: 1, yAxisIndex: 1, showSymbol: false, lineStyle: { color: '#38bdf8', width: 1.4, shadowBlur: 8, shadowColor: 'rgba(56, 189, 248, 0.4)' } },
+      { name: 'DIF', type: 'line', data: macdData.dif, xAxisIndex: 1, yAxisIndex: 1, showSymbol: false, lineStyle: { color: '#38bdf8', width: 1.4 } },
       { name: 'DEA', type: 'line', data: macdData.dea, xAxisIndex: 1, yAxisIndex: 1, showSymbol: false, lineStyle: { color: '#f59e0b', width: 1.4 } }
     );
   } else if (currentSubInd === 'rsi') {
@@ -959,7 +1083,7 @@ function renderChart() {
         xAxisIndex: 1,
         yAxisIndex: 1,
         showSymbol: false,
-        lineStyle: { color: '#c084fc', width: 1.8, shadowBlur: 8, shadowColor: 'rgba(192, 132, 252, 0.4)' },
+        lineStyle: { color: '#c084fc', width: 1.6 },
         markLine: {
           silent: true,
           symbol: 'none',
@@ -972,7 +1096,7 @@ function renderChart() {
     );
   } else {
     if (volSpan) volSpan.textContent = tr('chartVolume');
-    if (volOverlay && kVols.length) volOverlay.textContent = formatChartValue(Math.abs(kVols[kVols.length - 1]));
+    if (volOverlay && kVols.length) volOverlay.textContent = formatAxisVol(kVols[kVols.length - 1]);
 
     seriesList.push(
       {
@@ -983,7 +1107,13 @@ function renderChart() {
         yAxisIndex: 1,
         itemStyle: {
           borderRadius: [2, 2, 0, 0],
-          color: p => p.data >= 0 ? new echarts.graphic.LinearGradient(0, 0, 0, 1, [{offset: 0, color: 'rgba(16,185,129,.8)'}, {offset: 1, color: 'rgba(16,185,129,.15)'}]) : new echarts.graphic.LinearGradient(0, 0, 0, 1, [{offset: 0, color: 'rgba(244,63,94,.15)'}, {offset: 1, color: 'rgba(244,63,94,.8)'}])
+          color: p => {
+            const candle = kSeries[p.dataIndex];
+            const isUp = candle ? Number(candle[1]) >= Number(candle[0]) : true;
+            return isUp
+              ? new echarts.graphic.LinearGradient(0, 0, 0, 1, [{offset: 0, color: 'rgba(16,185,129,.85)'}, {offset: 1, color: 'rgba(16,185,129,.22)'}])
+              : new echarts.graphic.LinearGradient(0, 0, 0, 1, [{offset: 0, color: 'rgba(244,63,94,.85)'}, {offset: 1, color: 'rgba(244,63,94,.22)'}]);
+          }
         }
       }
     );
@@ -991,7 +1121,10 @@ function renderChart() {
 
   chart.setOption({
     xAxis: [{ data: kTimes }, { data: kTimes }],
-    yAxis: [extent, { scale: true }],
+    yAxis: [
+      extent,
+      { scale: currentSubInd !== 'vol', min: currentSubInd === 'vol' ? 0 : null, splitNumber: 2 }
+    ],
     series: seriesList
   }, { replaceMerge: ['series'] });
 
@@ -1003,14 +1136,15 @@ function applyRealtimeKline(k) {
   if (!kOpenTimes.length || kSymbol !== currentSymbol) return;
   const lastT = kOpenTimes[kOpenTimes.length-1];
   if (k.open_time < lastT) return; // 过期tick
+  const interval = document.getElementById('interval-select')?.value || '2h';
   if (k.open_time === lastT) {
     kSeries[kSeries.length-1] = [k.open, k.close, k.low, k.high];
-    kVols[kVols.length-1] = k.close >= k.open ? k.volume : -k.volume;
+    kVols[kVols.length-1] = Math.abs(Number(k.volume || 0));
   } else {
     kOpenTimes.push(k.open_time);
-    kTimes.push(fmtTime(k.open_time));
+    kTimes.push(fmtTime(k.open_time, interval));
     kSeries.push([k.open, k.close, k.low, k.high]);
-    kVols.push(k.close >= k.open ? k.volume : -k.volume);
+    kVols.push(Math.abs(Number(k.volume || 0)));
     if (kOpenTimes.length > 250) { kOpenTimes.shift(); kTimes.shift(); kSeries.shift(); kVols.shift(); }
   }
   renderChart();

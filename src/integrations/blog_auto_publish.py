@@ -1270,7 +1270,9 @@ class SquareAutoPublisher:
         # 若指定了立即发布或配置开启了 publish_on_start，启动时先执行一次
         config = __import__("config").load_config()
         cfg = config.get("square_auto_publish") or {}
-        if (run_immediately or cfg.get("publish_on_start", False)) and cfg.get("enabled", False):
+        # 部署重启不应产生额外的外部发帖；不影响人工触发或原有定时计划。
+        on_start = cfg.get("publish_on_start", False) and os.getenv("AETHER_SKIP_STARTUP_POST") != "1"
+        if (run_immediately or on_start) and cfg.get("enabled", False):
             await self._safe_run_once()
 
         while True:

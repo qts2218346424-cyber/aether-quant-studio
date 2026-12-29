@@ -8,6 +8,19 @@ function connectWS() {
   ws.onmessage = e => { try { updateUI(JSON.parse(e.data)); } catch (error) { console.error('WebSocket message error', error); } };
 }
 
+function syncPositionBoundary(d) {
+  if (typeof simpleUiState !== 'undefined') {
+    if (typeof d.positions_stale === 'boolean') simpleUiState.positionsStale = d.positions_stale;
+    if (Array.isArray(d.ai_symbols)) {
+      simpleUiState.aiSymbols = d.ai_symbols;
+      document.getElementById('st-ai-summary').textContent = '实盘 AI 范围 · ' + d.ai_symbols.length + ' 个合约';
+      document.getElementById('st-ai-scope').textContent = d.ai_symbols.length
+        ? '专属：' + d.ai_symbols.join('、') + '。已有手动仓或未识别委托时暂停自动操作。'
+        : '未授权任何合约。所有实盘合约均禁止 AI 操作。';
+    }
+  }
+}
+
 function updateUI(d) {
   const connection = document.getElementById('ws-text');
   const indicator = document.getElementById('ws-dot');
@@ -24,6 +37,7 @@ function updateUI(d) {
     connection.removeAttribute('title');
     indicator.className = 'conn-dot on';
   }
+  syncPositionBoundary(d);
   // Stats
   if (d.balance !== undefined) smoothAnimateNumber(document.getElementById('s-balance'), Number(d.balance), { suffix: ' U', decimals: 2 });
   if (d.unrealized_pnl !== undefined) {
@@ -78,23 +92,31 @@ function updateUI(d) {
       gb.title = `${tr('center')} ${g.center} | ${tr('spacing')} ${g.spacing} | ${tr('leverage')} ${g.lev}x`;
     } else { gb.style.display = 'none'; }
   }
-  // Symbols (持仓+观察币, 动态更新)
+  // Symbols (持仓+观察币, 动态更新；保留用户手动选中的当前币种避免切币回弹)
   const syms = d.all_symbols || d.symbols;
   if (syms && syms.length) {
+    const mergedSyms = [...syms];
+    if (currentSymbol && !mergedSyms.includes(currentSymbol)) {
+      mergedSyms.push(currentSymbol);
+    }
     const sel = document.getElementById('symbol-select');
     const opts = [...sel.options].map(o => o.value);
-    if (JSON.stringify(opts) !== JSON.stringify(syms)) {
-      const cur = sel.value;
+    if (JSON.stringify(opts) !== JSON.stringify(mergedSyms)) {
+      const cur = currentSymbol || sel.value;
       sel.innerHTML = '';
-      syms.forEach(s => sel.add(new Option(s, s)));
-      sel.value = syms.includes(cur) ? cur : syms[0];
-      if (!currentSymbol || !syms.includes(currentSymbol)) currentSymbol = sel.value;
+      mergedSyms.forEach(s => sel.add(new Option(s, s)));
+      sel.value = mergedSyms.includes(cur) ? cur : mergedSyms[0];
+      if (!currentSymbol || !mergedSyms.includes(currentSymbol)) currentSymbol = sel.value;
     }
   }
   // Indicators + Score
-  if (d.indicators && d.indicators[currentSymbol]) renderIndicators(d.indicators[currentSymbol]);
+  if (d.indicators && d.indicators[currentSymbol]) renderIndicators(d.indicators[currentSymbol], currentSymbol);
   if (d.smart_money && d.smart_money[currentSymbol]) renderSmartMoney(d.smart_money[currentSymbol]);
   if (Array.isArray(d.execution_events)) renderExecutionEvents(d.execution_events);
+  // 混合三模式与人工待审批实时同步
+  if (typeof syncV3HybridControlFromWS === 'function') {
+    syncV3HybridControlFromWS(d);
+  }
   // Signals
   if (d.last_signal) prependSignal(d.last_signal);
   // 实时K线更新(仅当显示的周期与后端推送周期一致时)
@@ -103,11 +125,13 @@ function updateUI(d) {
       document.getElementById('interval-select').value === streamInterval) {
     applyRealtimeKline(d.latest_klines[currentSymbol]);
   }
+  if (typeof window.syncSimpleModeUI === 'function') window.syncSimpleModeUI();
 }
 
 function fmt(v, dec) { return parseFloat(v).toFixed(dec); }
 
 let lastIndicators = null;
+let lastIndicatorsSymbol = '';
 let lastSmartMoney = null;
 let lastAiPayload = null;
 let lastAiSymbol = '';
@@ -115,8 +139,9 @@ let lastRecommendPayload = null;
 let lastNewsPayload = null;
 let lastExecutionEvents = [];
 
-function renderIndicators(ind) {
+function renderIndicators(ind, sym = currentSymbol) {
   lastIndicators = ind;
+  lastIndicatorsSymbol = sym || currentSymbol || '';
   renderChartInfoPanel();
   const ribbon = ind.ribbon > 0 ? tr('bullish') : ind.ribbon < 0 ? tr('bearish') : tr('mixed');
   const items = [
@@ -178,29 +203,115 @@ function renderSmartMoney(sm) {
       <span>${txt('数据质量', 'Data quality')} <b>${Math.round(Number(sm.data_quality||0)*100)}%</b></span>
     </div>
     <div class="smart-reason">${escapeHtml(localizeRuntimeText(topComponents || sm.interpretation || '方向尚未形成共振'))}</div>`;
+  if (typeof window.syncSimpleModeUI === 'function') window.syncSimpleModeUI();
+}
+
+let proPosFilter = 'all';
+let proPosSort = 'pnl_desc';
+
+function setProPosFilter(filter) {
+  proPosFilter = ['all', 'profit', 'loss', 'unprotected'].includes(filter) ? filter : 'all';
+  document.querySelectorAll('#pro-pos-toolbar [data-pro-pos-filter]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.proPosFilter === proPosFilter);
+  });
+  renderPositions(lastPositions || []);
+}
+
+function setProPosSort(sort) {
+  proPosSort = sort || 'pnl_desc';
+  renderPositions(lastPositions || []);
+}
+
+function _formatProtBadgesHtml(symbol, side) {
+  const protMap = (typeof simpleUiState !== 'undefined' && simpleUiState.protectionsMap) ? simpleUiState.protectionsMap : {};
+  const prot = protMap[`${symbol}:${String(side || '').toUpperCase()}`] || { sl: [], tp: [] };
+  const fmtPx = v => (typeof formatSimplePrice === 'function' ? formatSimplePrice(v) : Number(v).toPrecision(5));
+  const badges = [];
+  if (prot.sl?.length) badges.push(`<span class="simple-prot-badge sl">🛡️ 止损 ${fmtPx(prot.sl[0].trigger_price)}</span>`);
+  if (prot.tp?.length) badges.push(`<span class="simple-prot-badge tp">🎯 止盈 ${fmtPx(prot.tp[0].trigger_price)}</span>`);
+  if (!badges.length) badges.push('<span class="simple-prot-badge warn">⚠️ 未设保护</span>');
+  return { html: badges.join(''), hasProt: Boolean(prot.sl?.length || prot.tp?.length) };
 }
 
 function renderPositions(positions) {
   const el = document.getElementById('pos-list');
-  if (!positions.length) { el.innerHTML = `<div class="empty-state">${tr('noPositions')}</div>`; if (chart) renderChart(); return; }
-  el.innerHTML = positions.map(p => {
-    const sideClass = String(p.side || '').toLowerCase();
+  if (!el) return;
+  const list = Array.isArray(positions) ? positions : [];
+  if (list.length && typeof refreshAllPositionProtections === 'function' && typeof simpleUiState !== 'undefined' && (Date.now() - (simpleUiState.protectionsFetchedAt || 0)) > 20000) {
+    refreshAllPositionProtections(false);
+  }
+  if (!list.length) {
+    el.innerHTML = `<div class="empty-state">${tr('noPositions')}</div>`;
+    if (chart) renderChart();
+    if (typeof window.syncSimpleModeUI === 'function') window.syncSimpleModeUI();
+    return;
+  }
+
+  const enriched = list.map(p => {
+    const isLong = String(p.side || '').toUpperCase() === 'LONG';
+    const sideEn = isLong ? 'LONG' : 'SHORT';
+    const entry = Number(p.entry_price || 0);
+    const mark = Number(p.mark_price || 0);
+    const qty = Number(p.qty || 0);
+    const pnl = Number(p.unrealized_pnl || 0);
+    const notional = qty * (mark || entry);
+    const movePct = entry > 0 && mark > 0 ? ((isLong ? (mark - entry) : (entry - mark)) / entry * 100) : 0;
+    const protInfo = _formatProtBadgesHtml(p.symbol, sideEn);
+    return { p, isLong, sideEn, entry, mark, qty, pnl, notional, movePct, protInfo };
+  });
+
+  const filtered = enriched.filter(x => {
+    if (proPosFilter === 'profit') return x.pnl > 0;
+    if (proPosFilter === 'loss') return x.pnl < 0;
+    if (proPosFilter === 'unprotected') return !x.protInfo.hasProt;
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    if (proPosSort === 'pnl_asc') return a.pnl - b.pnl;
+    if (proPosSort === 'pct_desc') return b.movePct - a.movePct;
+    if (proPosSort === 'notional_desc') return b.notional - a.notional;
+    return b.pnl - a.pnl;
+  });
+
+  if (!filtered.length) {
+    el.innerHTML = '<div class="empty-state">当前筛选条件下无匹配持仓</div>';
+    if (chart) renderChart();
+    if (typeof window.syncSimpleModeUI === 'function') window.syncSimpleModeUI();
+    return;
+  }
+
+  const mode = typeof getRuntimeTradingMode === 'function' ? getRuntimeTradingMode() : 'LIVE';
+  const stale = typeof simpleUiState !== 'undefined' && Boolean(simpleUiState.positionsStale);
+  const disAttr = (!stale && ['LIVE', 'MICRO_LIVE'].includes(mode)) ? '' : 'disabled';
+
+  el.innerHTML = filtered.map(({ p, isLong, sideEn, entry, mark, qty, pnl, notional, movePct, protInfo }) => {
+    const sideClass = sideEn.toLowerCase();
+    const safeSym = escapeHtml(p.symbol);
+    const jsSym = escapeJsStr(p.symbol);
+    const selectedCls = (typeof currentSymbol !== 'undefined' && currentSymbol === p.symbol) ? 'selected' : '';
     return `
-    <div class="pos-card ${sideClass}">
+    <div class="pos-card ${sideClass} ${selectedCls}">
       <div class="pos-header">
-        <span class="pos-sym">${p.symbol}</span>
+        <button type="button" class="pos-sym pro-pos-sym-btn" onclick="selectSymbolAndShow('${jsSym}')" title="切换主图查看 ${safeSym}">${safeSym}</button>
         <span class="pos-side-tag ${sideClass}">${displaySide(p.side, true)} ${p.leverage}x</span>
       </div>
       <div class="pos-details">
-        <span>${tr('quantity')}: ${p.qty}</span>
-        <span>${tr('entryPrice')}: ${p.entry_price}</span>
-        <span>${tr('markPrice')}: ${p.mark_price}</span>
-        <span class="pnl" style="color:${p.unrealized_pnl>=0?'var(--green)':'var(--red)'}">${tr('pnl')}: ${fmt(p.unrealized_pnl,3)}</span>
+        <span>${tr('quantity')}: ${qty} (≈${notional.toFixed(1)}U)</span>
+        <span>${tr('entryPrice')}: ${entry}</span>
+        <span>${tr('markPrice')}: ${mark}</span>
+        <span class="pnl" style="color:${pnl>=0?'var(--green)':'var(--red)'}">${pnl>=0?'+':''}${fmt(pnl,2)}U (${movePct>=0?'+':''}${movePct.toFixed(1)}%)</span>
       </div>
-      <button class="pos-close-btn" onclick="closePosition('${p.symbol}')">${tr('closePosition')}</button>
+      <div class="simple-pos-prot-bar pro-pos-prot-bar">${protInfo.html}</div>
+      <div class="pro-pos-actions">
+        <button type="button" class="simple-pos-action-btn" onclick="openSimpleTpSlModal('${jsSym}','${sideEn}')" ${disAttr}>🛡️ 止盈止损</button>
+        <button type="button" class="simple-pos-action-btn" onclick="openSimplePartialClose('${jsSym}','${sideEn}')" ${disAttr}>部分平仓</button>
+        <button type="button" class="pos-close-btn pro-pos-close-inline" onclick="closePosition('${jsSym}','${sideEn}')" ${disAttr}>全平</button>
+      </div>
     </div>`;
    }).join('');
   if (chart) renderChart();
+  if (typeof window.syncSimpleModeUI === 'function') window.syncSimpleModeUI();
 }
 
 let lastSigTime = '';
@@ -292,10 +403,16 @@ function selectSymbolAndShow(symbol) {
     select.add(new Option(symbol, symbol));
   }
   if (select) select.value = symbol;
+  if (symbol !== currentSymbol) {
+    lastIndicators = null;
+    lastIndicatorsSymbol = '';
+    lastSmartMoney = null;
+  }
   currentSymbol = symbol;
   switchView('single');
   loadKlines();
   loadAIAnalysis();
+  if (typeof window.syncSimpleModeUI === 'function') window.syncSimpleModeUI();
 }
 
 function selectRankingSymbol(symbol) {
@@ -305,8 +422,19 @@ function selectRankingSymbol(symbol) {
 function toggleReportsDropdown(e) {
   if (e) e.stopPropagation();
   const menu = document.getElementById('reports-dropdown-menu');
+  const btn = document.getElementById('reports-hub-btn');
   if (!menu) return;
-  menu.style.display = (menu.style.display === 'none' || !menu.style.display) ? 'block' : 'none';
+  const isOpen = menu.style.display === 'block';
+  if (typeof closeTradingModeMenu === 'function') closeTradingModeMenu();
+  if (isOpen) {
+    closeReportsDropdown();
+    return;
+  }
+  if (typeof window.positionFloatingPopover === 'function' && btn) {
+    window.positionFloatingPopover(btn, menu, true);
+  } else {
+    menu.style.display = 'block';
+  }
 }
 function closeReportsDropdown() {
   const menu = document.getElementById('reports-dropdown-menu');
@@ -316,8 +444,13 @@ window.toggleReportsDropdown = toggleReportsDropdown;
 window.closeReportsDropdown = closeReportsDropdown;
 window.addEventListener('click', function(e) {
   const dropdown = document.querySelector('.reports-hub-dropdown');
-  if (dropdown && !dropdown.contains(e.target)) {
-    closeReportsDropdown();
+  const menu = document.getElementById('reports-dropdown-menu');
+  if (menu && menu.style.display !== 'none') {
+    const insideBtn = dropdown && dropdown.contains(e.target);
+    const insideMenu = menu.contains(e.target);
+    if (!insideBtn && !insideMenu) {
+      closeReportsDropdown();
+    }
   }
 });
 
@@ -326,6 +459,7 @@ let currentQuickOrder = {
   symbol: '',
   price: 0,
   side: 'LONG',
+  marginMode: 'CROSSED',
   leverage: 5,
   margin: 20,
   maxLeverage: 50,
@@ -343,11 +477,13 @@ async function openQuickOrderModal(symbol, initSide, initLev, initMargin, initSl
 
   const savedLev = parseInt(localStorage.getItem('qo_last_leverage')) || 5;
   const savedMargin = parseFloat(localStorage.getItem('qo_last_margin')) || 20;
+  const savedMarginMode = localStorage.getItem('qo_last_margin_mode') === 'ISOLATED' ? 'ISOLATED' : 'CROSSED';
 
   currentQuickOrder = {
     symbol: symbol,
     price: 0,
     side: (initSide || 'LONG').toUpperCase(),
+    marginMode: savedMarginMode,
     leverage: initLev != null ? parseInt(initLev) : savedLev,
     margin: initMargin != null ? parseFloat(initMargin) : savedMargin,
     maxLeverage: 50,
@@ -364,6 +500,7 @@ async function openQuickOrderModal(symbol, initSide, initLev, initMargin, initSl
   document.getElementById('qo-error-msg').style.display = 'none';
   document.getElementById('qo-error-msg').textContent = '';
 
+  setQuickOrderMarginMode(currentQuickOrder.marginMode);
   setQuickOrderSide(currentQuickOrder.side);
   setQuickOrderLeverage(currentQuickOrder.leverage, false);
   setQuickOrderMargin(currentQuickOrder.margin, false);
@@ -385,8 +522,10 @@ async function openQuickOrderModal(symbol, initSide, initLev, initMargin, initSl
         document.getElementById('qo-lev-slider').max = Math.min(p.max_leverage, 50);
         document.getElementById('qo-lev-input').max = p.max_leverage;
       }
-      if (p.balance != null) {
-        document.getElementById('qo-user-balance').textContent = Number(p.balance).toFixed(2);
+      const availBal = p.available_balance != null ? p.available_balance : p.balance;
+      if (availBal != null) {
+        const balEl = document.getElementById('qo-user-balance');
+        if (balEl) balEl.textContent = Number(availBal).toFixed(2);
       }
       document.getElementById('qo-price').textContent = p.price ? Number(p.price).toPrecision(6) : '--';
       const scoreText = p.score != null ? `策略评分 ${p.score}` : '多因子扫描';
@@ -419,18 +558,71 @@ function closeQuickOrderModal() {
   if (overlay) overlay.style.display = 'none';
 }
 
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const overlay = document.getElementById('quick-order-overlay');
+    if (overlay && overlay.style.display !== 'none') closeQuickOrderModal();
+  }
+});
+
+function setQuickOrderMarginMode(mode) {
+  const next = String(mode || 'CROSSED').toUpperCase() === 'ISOLATED' ? 'ISOLATED' : 'CROSSED';
+  currentQuickOrder.marginMode = next;
+  document.getElementById('qo-mm-crossed')?.classList.toggle('active', next === 'CROSSED');
+  document.getElementById('qo-mm-isolated')?.classList.toggle('active', next === 'ISOLATED');
+  const hint = document.getElementById('qo-side-hint');
+  if (hint) hint.textContent = next === 'ISOLATED' ? '当前逐仓开单' : '当前全仓开单';
+  try { localStorage.setItem('qo_last_margin_mode', next); } catch (_) {}
+  updateQuickOrderSubmitLabel();
+}
+
+function updateQuickOrderSubmitLabel() {
+  const submitBtn = document.getElementById('qo-submit-btn');
+  if (!submitBtn || currentQuickOrder.submitting) return;
+  const isLong = currentQuickOrder.side === 'LONG';
+  const mmText = currentQuickOrder.marginMode === 'ISOLATED' ? '逐仓' : '全仓';
+  submitBtn.className = `qo-btn-submit ${isLong ? 'long' : 'short'}`;
+  submitBtn.textContent = `${isLong ? '做多' : '做空'} · ${mmText} ${currentQuickOrder.symbol || ''}`;
+}
+
+function clearQuickOrderSlTp() {
+  currentQuickOrder.sl = null;
+  currentQuickOrder.tp = null;
+  const slEl = document.getElementById('qo-sl-input');
+  const tpEl = document.getElementById('qo-tp-input');
+  if (slEl) slEl.value = '';
+  if (tpEl) tpEl.value = '';
+  recalcQuickOrder();
+}
+
+function qoQuickPct(which, pct) {
+  const px = Number(currentQuickOrder.price || 0);
+  if (px <= 0) return;
+  const isLong = currentQuickOrder.side === 'LONG';
+  const r = Math.abs(Number(pct) || 8) / 100;
+  let target = 0;
+  if (which === 'sl') {
+    target = isLong ? px * (1 - r) : px * (1 + r);
+    const fmtPx = typeof formatSimplePrice === 'function' ? formatSimplePrice(target) : Number(target).toPrecision(6);
+    document.getElementById('qo-sl-input').value = fmtPx;
+    currentQuickOrder.sl = parseFloat(fmtPx);
+  } else {
+    target = isLong ? px * (1 + r) : px * Math.max(0.05, 1 - r);
+    const fmtPx = typeof formatSimplePrice === 'function' ? formatSimplePrice(target) : Number(target).toPrecision(6);
+    document.getElementById('qo-tp-input').value = fmtPx;
+    currentQuickOrder.tp = parseFloat(fmtPx);
+  }
+  recalcQuickOrder();
+}
+
 function setQuickOrderSide(side) {
   currentQuickOrder.side = side;
   const isLong = side === 'LONG';
   const longBtn = document.getElementById('qo-btn-long');
   const shortBtn = document.getElementById('qo-btn-short');
-  const submitBtn = document.getElementById('qo-submit-btn');
   if (longBtn) longBtn.classList.toggle('active', isLong);
   if (shortBtn) shortBtn.classList.toggle('active', !isLong);
-  if (submitBtn) {
-    submitBtn.className = `qo-btn-submit ${isLong ? 'long' : 'short'}`;
-    submitBtn.textContent = isLong ? `🟢 立即做多 ${currentQuickOrder.symbol || ''}` : `🔴 立即做空 ${currentQuickOrder.symbol || ''}`;
-  }
+  updateQuickOrderSubmitLabel();
   recalcQuickOrder();
 }
 
@@ -501,7 +693,15 @@ function recalcQuickOrder() {
     const bufferTextEl = document.getElementById('qo-liq-buffer-text');
     const barFillEl = document.getElementById('qo-liq-bar-fill');
 
-    if (liqPriceEl) liqPriceEl.textContent = `${estLiq.toFixed(2)} U`;
+    const formatQoPrice = (val) => {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n <= 0) return '--';
+      if (typeof formatSimplePrice === 'function') return formatSimplePrice(n);
+      if (n >= 1000) return n.toFixed(2);
+      if (n >= 1) return n.toFixed(4);
+      return n.toPrecision(5);
+    };
+    if (liqPriceEl) liqPriceEl.textContent = `${formatQoPrice(estLiq)} U`;
     if (bufferTextEl && barFillEl) {
       if (lev <= 10) {
         bufferTextEl.textContent = `${bufferPct.toFixed(1)}% (极安全)`;
@@ -579,10 +779,12 @@ async function submitQuickOrder() {
   const payload = {
     symbol: currentQuickOrder.symbol,
     side: currentQuickOrder.side,
+    margin_mode: currentQuickOrder.marginMode || 'CROSSED',
     leverage: currentQuickOrder.leverage,
     margin: currentQuickOrder.margin,
     sl: currentQuickOrder.sl,
     tp: currentQuickOrder.tp,
+    optional_protection: true,
   };
 
   currentQuickOrder.submitting = true;
@@ -594,21 +796,30 @@ async function submitQuickOrder() {
     const isJSON = (res.headers.get('content-type') || '').includes('application/json');
     const data = isJSON ? await res.json() : {};
     if (!res.ok || !isJSON || data.ok === false || data.error) {
-      errEl.textContent = '下单被拒绝: ' + (data.error || data.detail || `HTTP ${res.status}`);
+      const errText = String(data.error || '');
+      if (errText.includes('只读')) {
+        errEl.innerHTML = `下单被拒绝: ${escapeHtml(errText)} <button type="button" class="btn-sm" style="margin-left:8px;padding:2px 8px;background:#10b981;color:#fff;border:none;border-radius:4px;cursor:pointer" onclick="selectTradingMode('PAPER');document.getElementById('qo-error-msg').style.display='none';">🧪 一键切模拟实盘</button>`;
+      } else if (errText.includes('急停')) {
+        errEl.innerHTML = `下单被拒绝: ${escapeHtml(errText)} <button type="button" class="btn-sm" style="margin-left:8px;padding:2px 8px;background:#ef4444;color:#fff;border:none;border-radius:4px;cursor:pointer" onclick="onEmergencyKillClick()">🔓 解除急停</button>`;
+      } else {
+        errEl.textContent = '下单被拒绝: ' + errText;
+      }
       errEl.style.display = 'block';
       submitBtn.disabled = false;
-      submitBtn.textContent = currentQuickOrder.side === 'LONG' ? `🟢 立即做多 ${currentQuickOrder.symbol}` : `🔴 立即做空 ${currentQuickOrder.symbol}`;
       currentQuickOrder.submitting = false;
+      updateQuickOrderSubmitLabel();
       return;
     }
 
     closeQuickOrderModal();
+    const mmLabel = (data.margin_mode || currentQuickOrder.marginMode) === 'ISOLATED' ? '逐仓' : '全仓';
+    const filledNotional = Number(data.notional || (Number(data.qty || 0) * Number(data.price || 0)) || 0);
     alert(`🎉 下单成功!\n` +
       `合约: ${data.symbol}\n` +
-      `方向: ${data.side === 'LONG' ? '做多 🟢' : '做空 🔴'}\n` +
+      `方向: ${data.side === 'LONG' ? '做多 🟢' : '做空 🔴'} · ${mmLabel}\n` +
       `杠杆: ${data.leverage}x\n` +
-      `成交量: ${data.qty} (投入 ${currentQuickOrder.margin}U, 名义 ${Number(data.notional || 0).toFixed(1)}U)\n` +
-      `保护单: SL ${data.sl || '--'} / TP ${data.tp || '--'}`);
+      `成交量: ${data.qty} (保证金约 ${Number(data.margin || currentQuickOrder.margin).toFixed(2)}U, 名义 ${filledNotional.toFixed(2)}U)\n` +
+      `保护单: SL ${data.sl || '未设'} / TP ${data.tp || '未设'}`);
 
     const posTab = document.querySelector('.side-tab[data-tab="positions"]');
     if (posTab && typeof switchSideTab === 'function') switchSideTab(posTab);
@@ -618,7 +829,7 @@ async function submitQuickOrder() {
   } finally {
     currentQuickOrder.submitting = false;
     submitBtn.disabled = false;
-    submitBtn.textContent = currentQuickOrder.side === 'LONG' ? `🟢 立即做多 ${currentQuickOrder.symbol}` : `🔴 立即做空 ${currentQuickOrder.symbol}`;
+    updateQuickOrderSubmitLabel();
   }
 }
 
@@ -1094,15 +1305,26 @@ function renderExecutionEvents(events) {
 async function toggleAuto() {
   const badge = document.getElementById('auto-badge');
   const enabled = badge.classList.contains('off');
-  await fetch('/api/auto_trade', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled}) });
+  if (enabled && ['LIVE', 'MICRO_LIVE'].includes(getRuntimeTradingMode())) {
+    const list = simpleUiState.aiSymbols || [];
+    if (!list.length) return alert('当前所有实盘合约都受保护。如需启用，请在服务器划分 AETHER_AI_SYMBOLS。');
+    if (!confirm('开启实盘自动交易？仅允许操作以下 AI 专属合约：' + list.join('、'))) return;
+  }
+  const res = await fetch('/api/auto_trade', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enabled}) });
+  const data = await res.json();
+  if (data.error) alert(data.error);
 }
-async function closePosition(symbol) {
-  if (!confirm(`平仓 ${symbol}?`)) return;
+async function closePosition(symbol, side) {
+  if (!['LIVE','MICRO_LIVE'].includes(getRuntimeTradingMode()) || simpleUiState.positionsStale) {
+    return alert('仅在实盘且持仓已同步时可平仓。请先核对交易模式与持仓。');
+  }
+  if (!confirm(`平仓 ${symbol} ${side === 'LONG' ? '多仓' : side === 'SHORT' ? '空仓' : ''}？`)) return;
   try {
-    const r = await fetchOrderIntent('/api/close', {symbol});
+    const r = await fetchOrderIntent('/api/close', {symbol, side});
     const d = await r.json();
     if (d.error) alert(`平仓失败: ${symbol}\n${d.error}`);
-    else if (d.orderId || d.status) alert(`平仓成功: ${symbol}\n订单号 ${d.orderId || '-'} · ${d.status || ''}`);
+    else if (d.ok && d.status === 'FILLED') alert(`平仓已成交: ${symbol}\n订单号 ${d.order_id || d.orderId || '-'} · 请核对剩余委托`);
+    else if (d.status) alert(`未确认全部平仓: ${symbol} · ${d.status}，请核对交易所。`);
     else if (d.msg) alert(d.msg);
     else alert(`平仓响应: ${symbol}\n` + JSON.stringify(d));
   } catch(e) { alert('平仓请求异常: ' + e.message); }
@@ -1410,14 +1632,22 @@ function renderPositionsGrid(positions) {
     return;
   }
 
+  const mode = typeof getRuntimeTradingMode === 'function' ? getRuntimeTradingMode() : 'LIVE';
+  const stale = typeof simpleUiState !== 'undefined' && Boolean(simpleUiState.positionsStale);
+  const disAttr = (!stale && ['LIVE', 'MICRO_LIVE'].includes(mode)) ? '' : 'disabled';
+
   // 构建/更新卡片
   grid.innerHTML = lastPositions.map(p => {
-    const cls = p.side.toLowerCase();
+    const sideEn = String(p.side || '').toUpperCase() === 'LONG' ? 'LONG' : 'SHORT';
+    const cls = sideEn.toLowerCase();
     const pnlColor = p.unrealized_pnl >= 0 ? 'var(--green)' : 'var(--red)';
+    const safeSym = escapeHtml(p.symbol);
+    const jsSym = escapeJsStr(p.symbol);
+    const protInfo = _formatProtBadgesHtml(p.symbol, sideEn);
     return `
     <div class="pos-chart-card ${cls}">
       <div class="pos-chart-header">
-        <span class="pos-chart-sym">${p.symbol}</span>
+        <button type="button" class="pos-chart-sym pro-pos-sym-btn" onclick="selectSymbolAndShow('${jsSym}');switchView('single')" title="切换到单图精看 ${safeSym}">${safeSym}</button>
         <div class="pos-chart-meta">
           <span class="pos-side-tag ${cls}">${displaySide(p.side, true)} ${p.leverage}x</span>
           <span id="pos-price-${p.symbol}">${p.mark_price}</span>
@@ -1425,6 +1655,14 @@ function renderPositionsGrid(positions) {
         </div>
       </div>
       <div class="pos-chart-body" id="pos-chart-${p.symbol}"></div>
+      <div class="pos-chart-footer">
+        <div class="simple-pos-prot-bar">${protInfo.html}</div>
+        <div class="pos-chart-actions">
+          <button type="button" class="simple-pos-action-btn" onclick="openSimpleTpSlModal('${jsSym}','${sideEn}')" ${disAttr}>止盈止损</button>
+          <button type="button" class="simple-pos-action-btn" onclick="openSimplePartialClose('${jsSym}','${sideEn}')" ${disAttr}>部分平仓</button>
+          <button type="button" class="simple-pos-close" onclick="closePosition('${jsSym}','${sideEn}')" ${disAttr}>全平</button>
+        </div>
+      </div>
     </div>`;
   }).join('');
 
@@ -1586,6 +1824,7 @@ function renderAIAnalysis(d, symbol) {
   html += `<div class="ai-refresh">${txt('更新于', 'Updated')} ${new Date().toLocaleTimeString(currentLanguage,{hour12:false})} · ${txt('30秒自动刷新', 'Auto-refreshes every 30s')}</div>`;
    panel.innerHTML = html;
    if (chart && currentSymbol === symbol) renderChart();
+   if (typeof window.syncSimpleModeUI === 'function') window.syncSimpleModeUI();
 }
 
 function renderAdviceBar(d, symbol) {
@@ -1827,7 +2066,7 @@ function renderNews(d) {
     for (const n of news) {
       const sentCls = n.sentiment > 0 ? 'bull' : n.sentiment < 0 ? 'bear' : 'neutral';
       const sentLabel = n.sentiment > 0 ? tr('bullishCount') : n.sentiment < 0 ? tr('bearishCount') : tr('neutralCount');
-      const title = n.url ? `<a href="${n.url}" target="_blank">${escapeHtml(n.title)}</a>` : escapeHtml(n.title);
+      const title = /^https?:\/\//i.test(n.url) ? `<a href="${escapeHtml(n.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>` : escapeHtml(n.title);
       html += `<div class="news-item">
         <span class="news-src">${n.source || ''}</span>
         <span class="news-title">${title}</span>

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import time
 import uuid
 from email.utils import parsedate_to_datetime
@@ -58,6 +59,87 @@ class BinanceFuturesClient:
         self._exchange_info_by_symbol: dict[str, dict] = {}
         self._exchange_info_ts: float = 0.0
         self._exchange_info_lock = asyncio.Lock()
+        self._rate_limit_until: float = 0.0
+        self._rate_limit_reason: str = ""
+        self._klines_cache: dict[tuple[str, str, int], tuple[float, list]] = {}
+        self._tickers_cache: tuple[float, list] | None = None
+        self._prices_cache: tuple[float, list] | None = None
+        self._used_weight_1m: int = 0
+        self._used_weight_ts: float = 0.0
+        self._rate_limit_probe_ts: float = 0.0
+        self._rest_sem = asyncio.Semaphore(3)
+
+    def clear_rate_limit(self) -> None:
+        self._rate_limit_until = 0.0
+        self._rate_limit_reason = ""
+        self._rate_limit_probe_ts = 0.0
+
+    def _update_used_weight(self, headers) -> None:
+        if not headers:
+            return
+        raw = headers.get("X-MBX-USED-WEIGHT-1M") or headers.get("x-mbx-used-weight-1m")
+        if raw is None:
+            return
+        try:
+            self._used_weight_1m = int(str(raw).strip())
+            self._used_weight_ts = time.time()
+        except (TypeError, ValueError):
+            pass
+
+    async def probe_rate_limit_recovery(self, force: bool = False) -> bool:
+        """在换节点或冷却期间用轻量 /fapi/v1/time 探测出口是否已恢复。"""
+        if not self.is_rate_limited():
+            return True
+        now = time.time()
+        if not force and (now - self._rate_limit_probe_ts) < 20.0:
+            return False
+        self._rate_limit_probe_ts = now
+        session = await self._get_session()
+        url = f"{self.base_url}/fapi/v1/time"
+        kwargs = {
+            "headers": self._headers(),
+            "timeout": aiohttp.ClientTimeout(total=6),
+        }
+        if self.proxy:
+            kwargs["proxy"] = self.proxy
+        try:
+            async with session.request("GET", url, **kwargs) as resp:
+                self._update_used_weight(resp.headers)
+                if resp.status == 200:
+                    self.clear_rate_limit()
+                    return True
+                if resp.status in (418, 429):
+                    data = await resp.json(content_type=None)
+                    self._record_rate_limit(resp.status, data, resp.headers.get("Retry-After"))
+                return False
+        except Exception:
+            return False
+
+    def is_rate_limited(self) -> bool:
+        return time.time() < getattr(self, "_rate_limit_until", 0.0)
+
+    def rate_limit_remaining_sec(self) -> int:
+        return max(0, int(math.ceil(getattr(self, "_rate_limit_until", 0.0) - time.time())))
+
+    def _record_rate_limit(self, status: int, data, retry_after: str | None = None) -> None:
+        now = time.time()
+        msg = str(data or "")
+        wait_sec = 120.0 if status == 418 else 30.0
+        until_ts = now + wait_sec
+        match = re.search(r"banned until\s+(\d+)", msg, re.IGNORECASE)
+        if match:
+            raw_val = int(match.group(1))
+            parsed_ts = raw_val / 1000.0 if raw_val > 1_000_000_000_000 else float(raw_val)
+            if parsed_ts > now:
+                until_ts = min(parsed_ts, now + 3600.0)
+        elif retry_after:
+            try:
+                until_ts = now + max(5.0, min(float(retry_after), 600.0))
+            except (TypeError, ValueError):
+                pass
+        if until_ts > self._rate_limit_until:
+            self._rate_limit_until = until_ts
+        self._rate_limit_reason = f"HTTP {status}: {msg[:180]}"
 
     async def sync_time(self):
         """同步本地时间与币安服务器时间"""
@@ -103,11 +185,13 @@ class BinanceFuturesClient:
         return fallback
 
     async def _request(self, method, path, params=None, signed=False):
+        if time.time() - self._used_weight_ts < 60 and self._used_weight_1m >= 1600:
+            await asyncio.sleep(1.5 if self._used_weight_1m >= 2000 else 0.5)
         base_params = dict(params or {})
         remaining_read_retries = 2 if method.upper() == "GET" else 0
         timestamp_retried = False
         while True:
-            if self._rate_limit_until > time.monotonic():
+            if self._rate_limit_until > time.time():
                 raise BinanceAPIError(429, {"msg": "Exchange cooldown active"})
             session = await self._get_session()
             request_params = dict(base_params)
@@ -117,28 +201,31 @@ class BinanceFuturesClient:
             if self.proxy:
                 kwargs["proxy"] = self.proxy
 
-            upper_method = method.upper()
-            if upper_method != "GET" and path in _EXCHANGE_WRITE_PATHS:
-                if not self.live_trading_enabled or self.paper_trading:
-                    raise OrderWriteBlocked(f"Exchange write blocked in simulated mode: {upper_method} {path}")
-                if upper_method == "POST" and path == "/fapi/v1/order":
-                    policy = getattr(self, "_allow_entry_now", None)
-                    if self.is_opening_order(base_params) and policy is not None and not policy():
-                        raise OrderWriteBlocked("Exchange entry blocked by the current risk state")
-
             try:
-                async with session.request(method, f"{self.base_url}{path}", **kwargs) as resp:
-                    status = resp.status
-                    if status in (418, 429):
-                        fallback = 120.0 if status == 418 else 5.0
-                        retry_after = self._retry_after_seconds(resp.headers.get("Retry-After"), fallback)
-                        self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + retry_after)
-                    try:
-                        data = await resp.json(content_type=None)
-                    except (ValueError, UnicodeError):
-                        if status == 200:
-                            raise BinanceAPIError(status, {"msg": "Invalid JSON response"}) from None
-                        data = {"msg": "Non-JSON exchange response"}
+                async with self._rest_sem:
+                    upper_method = method.upper()
+                    if upper_method != "GET" and path in _EXCHANGE_WRITE_PATHS:
+                        if not self.live_trading_enabled or self.paper_trading:
+                            raise OrderWriteBlocked(f"Exchange write blocked in simulated mode: {upper_method} {path}")
+                        if upper_method == "POST" and path == "/fapi/v1/order":
+                            policy = getattr(self, "_allow_entry_now", None)
+                            if self.is_opening_order(base_params) and policy is not None and not policy():
+                                raise OrderWriteBlocked("Exchange entry blocked by the current risk state")
+                    async with session.request(method, f"{self.base_url}{path}", **kwargs) as resp:
+                        self._update_used_weight(resp.headers)
+                        status = resp.status
+                        if status in (418, 429):
+                            fallback = 120.0 if status == 418 else 5.0
+                            retry_after = self._retry_after_seconds(resp.headers.get("Retry-After"), fallback)
+                            self._rate_limit_until = max(self._rate_limit_until, time.time() + retry_after)
+                        try:
+                            data = await resp.json(content_type=None)
+                        except (ValueError, UnicodeError):
+                            if status == 200:
+                                raise BinanceAPIError(status, {"msg": "Invalid JSON response"}) from None
+                            data = {"msg": "Non-JSON exchange response"}
+                        if status in (418, 429):
+                            self._record_rate_limit(status, data, resp.headers.get("Retry-After"))
             except (asyncio.TimeoutError, aiohttp.ClientConnectionError, ConnectionResetError):
                 if not remaining_read_retries:
                     raise
@@ -158,23 +245,70 @@ class BinanceFuturesClient:
     # ========== 行情 ==========
     async def get_klines(self, symbol, interval="5m", limit=200,
                          start_time=None, end_time=None):
-        params = {"symbol": symbol, "interval": interval, "limit": min(int(limit), 1500)}
+        norm_sym = str(symbol).upper()
+        norm_lim = min(int(limit), 1500)
+        use_cache = start_time is None and end_time is None
+        cache_key = (norm_sym, str(interval), norm_lim)
+        ttl = 4.5 if norm_lim <= 5 else 30.0
+        if use_cache and cache_key in self._klines_cache:
+            ts, cached_rows = self._klines_cache[cache_key]
+            if time.time() - ts < ttl or self.is_rate_limited():
+                return [list(r) for r in cached_rows]
+
+        params = {"symbol": norm_sym, "interval": interval, "limit": norm_lim}
         if start_time:
             params["startTime"] = int(start_time)
         if end_time:
             params["endTime"] = int(end_time)
-        return await self._request("GET", "/fapi/v1/klines", params)
+        try:
+            rows = await self._request("GET", "/fapi/v1/klines", params)
+            if use_cache and isinstance(rows, list):
+                if len(self._klines_cache) > 300:
+                    oldest_key = min(self._klines_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._klines_cache.pop(oldest_key, None)
+                self._klines_cache[cache_key] = (time.time(), rows)
+            return rows
+        except Exception:
+            if use_cache and cache_key in self._klines_cache:
+                return [list(r) for r in self._klines_cache[cache_key][1]]
+            raise
 
     async def get_ticker(self, symbol):
         return await self._request("GET", "/fapi/v1/ticker/24hr", {"symbol": symbol})
 
     async def get_all_ticker_prices(self):
         """全市场最新价(weight≈2), 用于高频价格监控, 远轻于24hr全量"""
-        return await self._request("GET", "/fapi/v1/ticker/price")
+        now = time.time()
+        if self._prices_cache is not None:
+            ts, cached = self._prices_cache
+            if now - ts < 2.0 or self.is_rate_limited():
+                return cached
+        try:
+            data = await self._request("GET", "/fapi/v1/ticker/price")
+            if isinstance(data, list) and data:
+                self._prices_cache = (now, data)
+            return data
+        except Exception:
+            if self._prices_cache is not None:
+                return self._prices_cache[1]
+            raise
 
     async def get_all_tickers(self):
         """全市场24h行情(不传symbol返回所有交易对), 用于成交量排名筛选"""
-        return await self._request("GET", "/fapi/v1/ticker/24hr")
+        now = time.time()
+        if self._tickers_cache is not None:
+            ts, cached = self._tickers_cache
+            if now - ts < 30.0 or self.is_rate_limited():
+                return cached
+        try:
+            data = await self._request("GET", "/fapi/v1/ticker/24hr")
+            if isinstance(data, list) and data:
+                self._tickers_cache = (now, data)
+            return data
+        except Exception:
+            if self._tickers_cache is not None:
+                return self._tickers_cache[1]
+            raise
 
     async def get_funding_rate(self, symbol):
         return await self._request("GET", "/fapi/v1/fundingRate", {"symbol": symbol, "limit": 1})
@@ -276,50 +410,81 @@ class BinanceFuturesClient:
             pass
 
     async def place_protective_stop(self, symbol: str, position_side: str, kind: str,
-                                    stop_price: float, close_side: str) -> dict:
-        """交易所侧保护单: STOP_MARKET/TAKE_PROFIT_MARKET + closePosition, 标记价格触发。
-        服务宕机/断网时仓位仍有硬性止盈止损。
-        2025-12起新上市币条件单被迁移到Algo Order API(-4120), 自动降级走/fapi/v1/algoOrder。"""
+                                    stop_price: float, close_side: str, *, quantity=None,
+                                    close_position: bool = False) -> dict:
+        """标记价格触发。
+        - 当 close_position=True 或未传 quantity 时，提交 closePosition=true 条件单，
+          币安手机 App 持仓卡片的「止盈/止损」栏会直接显示该保护单。
+        - 当显式传入 quantity 且 close_position=False 时，按指定数量挂部分平仓条件单。
+        """
         if not self.live_trading_enabled or self.paper_trading:
             print(f"[PAPER-GUARD 模拟防护] 拦截交易所保护单: {symbol} {position_side} {kind} stop={stop_price}")
             mock_id = int(time.time() * 1000)
             return {
                 "orderId": mock_id,
+                "algoId": mock_id,
+                "algoStatus": "NEW",
                 "symbol": symbol.upper(),
                 "status": "NEW",
                 "clientOrderId": f"paper_stop_{mock_id}",
                 "stopPrice": str(stop_price),
+                "triggerPrice": str(stop_price),
+                "closePosition": bool(close_position or quantity is None),
                 "side": close_side,
                 "positionSide": position_side,
                 "_is_paper": True,
             }
         tick = await self._price_tick(symbol)
         stop = self._round_price(stop_price, tick)
-        params = {
-            "symbol": symbol.upper(),
-            "type": kind,
-            "side": close_side,
-            "positionSide": position_side,
-            "stopPrice": stop,
-            "closePosition": "true",
-            "workingType": "MARK_PRICE",
-            "priceProtect": "TRUE",
-        }
-        try:
-            return await self._request("POST", "/fapi/v1/order", params, signed=True)
-        except Exception as exc:
-            if "-4120" not in str(exc):
-                raise
+        direction = await self._position_side(position_side)
+        if close_position or quantity is None:
             algo_params = {
                 "symbol": symbol.upper(),
-                "algotype": "CONDITIONAL",
+                "algoType": "CONDITIONAL",
                 "type": kind,
                 "side": close_side,
-                "positionSide": position_side,
-                "triggerprice": stop,
+                "triggerPrice": stop,
+                "workingType": "MARK_PRICE",
                 "closePosition": "true",
+                "priceProtect": "TRUE",
             }
-            return await self._request("POST", "/fapi/v1/algoOrder", algo_params, signed=True)
+            if direction:
+                algo_params["positionSide"] = direction
+            try:
+                return await self._request("POST", "/fapi/v1/algoOrder", algo_params, signed=True)
+            except Exception as exc:
+                # 兼容旧接口或不支持 priceProtect 字段的情况
+                if "-1104" in str(exc) or "-1106" in str(exc):
+                    algo_params.pop("priceProtect", None)
+                    return await self._request("POST", "/fapi/v1/algoOrder", algo_params, signed=True)
+                raise
+        if not math.isfinite(float(quantity)) or float(quantity) <= 0:
+            raise ValueError("保护数量无效")
+        params = {
+            "symbol": symbol.upper(), "algoType": "CONDITIONAL", "type": kind,
+            "side": close_side, "triggerPrice": stop, "workingType": "MARK_PRICE",
+            "quantity": format(Decimal(str(quantity)), "f"),
+        }
+        if direction:
+            params["positionSide"] = direction
+        else:
+            params["reduceOnly"] = "true"
+        return await self._request("POST", "/fapi/v1/algoOrder", params, signed=True)
+
+    async def get_open_algo_orders(self, symbol: str | None = None) -> list:
+        params = {"symbol": symbol.upper()} if symbol else {}
+        return await self._request("GET", "/fapi/v1/openAlgoOrders", params, signed=True)
+
+    async def cancel_algo_order(self, symbol: str, algo_id: str):
+        if not self.live_trading_enabled or self.paper_trading:
+            return {"_is_paper": True}
+        # 条件委托撤销接口按唯一 algoId 定位，symbol 仅用于本地归属检查和提示。
+        if not re.fullmatch(r"[1-9][0-9]*", str(algo_id)):
+            raise ValueError(f"{symbol} 条件单标识无效")
+        result = await self._request("DELETE", "/fapi/v1/algoOrder", {"algoId": str(algo_id)}, signed=True)
+        if str(result.get("algoId")) != str(algo_id) or str(result.get("code")) != "200":
+            raise ValueError(f"{symbol} 条件单撤销未确认，请在交易所核对")
+        return result
 
     async def get_open_orders(self, symbol: str = None) -> list:
         params = {"symbol": symbol.upper()} if symbol else {}
@@ -407,11 +572,13 @@ class BinanceFuturesClient:
                 raise ValueError(f"Quantity for {symbol} rounds down to zero")
             params = {
                 "symbol": symbol.upper(), "type": "LIMIT", "timeInForce": "GTC",
-                "side": side, "positionSide": position_side,
+                "side": side,
                 "quantity": floored_qty,
                 "price": price_str,
                 "newOrderRespType": "RESULT",
             }
+            if position_side:
+                params["positionSide"] = position_side
             if client_order_id:
                 params["newClientOrderId"] = client_order_id[:36]
             try:
@@ -492,7 +659,7 @@ class BinanceFuturesClient:
 
     async def set_leverage(self, symbol, leverage):
         if not self.live_trading_enabled or self.paper_trading:
-            return {"symbol": symbol, "leverage": leverage, "simulated": True}
+            return {"symbol": symbol.upper(), "leverage": int(leverage), "_is_paper": True, "simulated": True}
         return await self._request("POST", "/fapi/v1/leverage", {
             "symbol": symbol, "leverage": leverage
         }, signed=True)
@@ -503,18 +670,23 @@ class BinanceFuturesClient:
         cached = self._leverage_caps.get(symbol)
         if cached:
             return cached
-        data = await self._request(
-            "GET", "/fapi/v1/leverageBracket", {"symbol": symbol}, signed=True)
-        rows = data if isinstance(data, list) else [data]
-        brackets = rows[0].get("brackets", []) if rows and isinstance(rows[0], dict) else []
-        maximum = max(
-            (int(float(item.get("initialLeverage", 0) or 0)) for item in brackets),
-            default=0,
-        )
-        if maximum < 1:
-            raise ValueError(f"leverage bracket missing for {symbol}")
-        self._leverage_caps[symbol] = maximum
-        return maximum
+        try:
+            data = await self._request(
+                "GET", "/fapi/v1/leverageBracket", {"symbol": symbol}, signed=True)
+            rows = data if isinstance(data, list) else [data]
+            brackets = rows[0].get("brackets", []) if rows and isinstance(rows[0], dict) else []
+            maximum = max(
+                (int(float(item.get("initialLeverage", 0) or 0)) for item in brackets),
+                default=0,
+            )
+            if maximum < 1:
+                raise ValueError(f"leverage bracket missing for {symbol}")
+            self._leverage_caps[symbol] = maximum
+            return maximum
+        except Exception as exc:
+            if not self.live_trading_enabled or self.paper_trading:
+                return 20
+            raise
 
     async def clamp_leverage(self, symbol: str, requested_leverage) -> tuple[int, int]:
         """Clamp a requested leverage to the symbol's current account-specific cap."""
@@ -522,10 +694,10 @@ class BinanceFuturesClient:
         requested = max(1, int(float(requested_leverage)))
         return min(requested, maximum), maximum
 
-    async def set_margin_type(self, symbol, margin_type="ISOLATED"):
+    async def set_margin_type(self, symbol, margin_type="CROSSED"):
         """Set margin mode before opening a new futures position."""
         if not self.live_trading_enabled or self.paper_trading:
-            return {"symbol": symbol, "simulated": True}
+            return {"symbol": symbol.upper(), "marginType": str(margin_type).upper(), "_is_paper": True, "simulated": True}
         return await self._request("POST", "/fapi/v1/marginType", {
             "symbol": symbol, "marginType": str(margin_type).upper()
         }, signed=True)
@@ -534,13 +706,16 @@ class BinanceFuturesClient:
     async def _position_side(self, direction: str):
         """双向持仓(对冲)模式下单必须带positionSide; 单向模式返回None"""
         if self.hedge_mode is None:
+            if not self.live_trading_enabled or self.paper_trading:
+                return None  # 模拟下单不查询真实账户，也不缓存模拟模式
             try:
                 mode = await self._request("GET", "/fapi/v1/positionSide/dual", signed=True)
-                self.hedge_mode = bool(mode.get("dualSidePosition"))
+                if not isinstance(mode.get("dualSidePosition"), bool):
+                    raise ValueError("持仓模式未返回")
+                self.hedge_mode = mode["dualSidePosition"]
                 print(f"[Client] 持仓模式: {'双向(对冲)' if self.hedge_mode else '单向'}")
             except Exception as e:
-                print(f"[Client] 查询持仓模式失败: {e}")
-                self.hedge_mode = False
+                raise RuntimeError("未确认单向/双向持仓模式，暂停下单") from e
         return direction if self.hedge_mode else None
 
     async def place_order(self, symbol, side, order_type="MARKET", quantity=None,
@@ -639,8 +814,7 @@ class BinanceFuturesClient:
     @staticmethod
     def _floor_qty(qty, decimals: int) -> float:
         decimals = max(0, int(decimals))
-        factor = 10 ** decimals
-        return math.floor(float(qty) * factor) / factor
+        return float(Decimal(str(qty)).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_DOWN))
 
     async def market_open_long(self, symbol, quantity):
         return await self.place_order(symbol, "BUY", "MARKET", quantity=quantity,

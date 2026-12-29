@@ -80,12 +80,12 @@ def test_mode_switch_synchronizes_client_only_after_persistence(monkeypatch):
     def failed_save(cfg):
         raise OSError("synthetic persistence error")
 
-    monkeypatch.setattr(config, "save_normalized_config", failed_save)
+    monkeypatch.setattr(config, "save_config", failed_save)
     with pytest.raises(OSError):
         Trader.set_trading_mode(state, "READONLY")
     assert state.trading_mode == "LIVE" and client.live_trading_enabled
 
-    monkeypatch.setattr(config, "save_normalized_config", lambda cfg: None)
+    monkeypatch.setattr(config, "save_config", lambda cfg: None)
     assert Trader.set_trading_mode(state, "READONLY")["ok"]
     assert not state.auto_trade and not client.live_trading_enabled and client.paper_trading
     assert client.cfg["trading_mode"] == "READONLY"

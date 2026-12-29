@@ -181,3 +181,17 @@ async def test_order_transport_rechecks_emergency_after_settings_and_leaves_exit
     session.request.assert_not_called()
     assert (await client.place_order("BTCUSDT", "SELL", quantity=1, reduce_only=True))["orderId"] == 19
     session.request.assert_called_once()
+
+
+def test_live_restart_recovers_uncertain_writes_without_claiming_manual_inventory(tmp_path):
+    target = tmp_path / "position_management.json"
+    target.write_text('{"version":1,"tp":{"BTCUSDT":{"side":"LONG"}},"grid":{}}')
+    target.with_name("live_order_intents.json").write_text('{"BTCUSDT":"fixture-order"}')
+    recovered = Trader.__new__(Trader)
+    recovered._position_state_file = lambda: target
+    recovered.client, recovered.risk = SimpleNamespace(), RiskManager()
+    recovered.tp_state, recovered.grid_state = {}, {}
+    recovered._restore_live_intents()
+    assert recovered.tp_state == recovered.grid_state == {}
+    assert recovered.client._unresolved_order_intents == {"BTCUSDT": "fixture-order"}
+    assert recovered.risk.circuit_breaker_active

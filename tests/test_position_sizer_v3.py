@@ -60,8 +60,8 @@ def test_r_multiple_inverse_position_sizing():
 
 
 def test_liquidation_safety_buffer_clamps_leverage():
-    sizer = PositionSizer({"risk_preset": "active"})  # active max_leverage = 8
-    # 止损距离 8% -> 2.5 倍强平缓冲需要 >= 20% 强平距离，因此杠杆被安全钳位在 <= 4x
+    sizer = PositionSizer({"risk_preset": "active"})  # active max_leverage = 20
+    # 止损距离 8% -> 1.8 倍强平缓冲需要 >= 14.9% 强平距离，因此杠杆被安全钳位在 <= 6x
     plan = sizer.calculate_plan(
         balance=1000.0,
         entry_price=100.0,
@@ -70,25 +70,29 @@ def test_liquidation_safety_buffer_clamps_leverage():
         risk_pct=2.0,
         max_exchange_leverage=50,
     )
-    assert plan["leverage"] <= 4
-    assert plan["liq_safety_ratio"] >= 2.4
+    assert plan["leverage"] <= 6
+    assert plan["liq_safety_ratio"] >= 1.8
 
 
 def test_portfolio_heat_and_same_direction_blocks():
     open_positions = [
         {"symbol": "BTCUSDT", "positionAmt": "0.02", "entryPrice": "80000", "markPrice": "80000"},
         {"symbol": "ETHUSDT", "positionAmt": "0.5", "entryPrice": "3000", "markPrice": "3000"},
+        {"symbol": "SOLUSDT", "positionAmt": "10", "entryPrice": "150", "markPrice": "150"},
+        {"symbol": "BNBUSDT", "positionAmt": "2", "entryPrice": "600", "markPrice": "600"},
     ]
     tp_state = {
         "BTCUSDT": {"side": "LONG", "stop_price": 78400.0},  # 0.02 * 1600 = 32U
         "ETHUSDT": {"side": "LONG", "stop_price": 2940.0},   # 0.5 * 60 = 30U
+        "SOLUSDT": {"side": "LONG", "stop_price": 147.0},    # 10 * 3 = 30U
+        "BNBUSDT": {"side": "LONG", "stop_price": 588.0},    # 2 * 12 = 24U
     }
     heat = compute_portfolio_heat(1000.0, open_positions, tp_state=tp_state)
-    assert heat["long_count"] == 2
-    assert heat["total_heat_u"] == 62.0
-    assert heat["total_heat_pct"] == 6.2
+    assert heat["long_count"] == 4
+    assert heat["total_heat_u"] == 116.0
+    assert heat["total_heat_pct"] == 11.6
 
-    sizer = PositionSizer({"risk_preset": "balanced"})  # max_same_direction=2, max_heat=4%
+    sizer = PositionSizer({"risk_preset": "balanced"})  # max_same_direction=4, max_heat=8%
     plan = sizer.calculate_plan(
         balance=1000.0,
         entry_price=100.0,
@@ -102,9 +106,9 @@ def test_portfolio_heat_and_same_direction_blocks():
 
 
 def test_risk_manager_gate_supports_portfolio_heat():
-    rm = RiskManager({"max_positions": 4, "max_single_risk_pct": 3.0})
+    rm = RiskManager({"max_positions": 6, "max_single_risk_pct": 5.0})
     rm.apply_preset("conservative")
-    assert rm.max_portfolio_heat_pct == 2.5
+    assert rm.max_portfolio_heat_pct == 5.0
     ok, _, reason, _ = rm.check_execution_risk_gate(
         symbol="SOLUSDT",
         side="LONG",
@@ -115,7 +119,7 @@ def test_risk_manager_gate_supports_portfolio_heat():
         open_positions=[],
         sl_price=98.0,
         data_last_updated_ts=time.time(),
-        portfolio_heat_pct=2.7,
+        portfolio_heat_pct=5.4,
         same_direction_count=0,
     )
     assert ok is False

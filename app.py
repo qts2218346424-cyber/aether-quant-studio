@@ -14,7 +14,7 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -22,10 +22,12 @@ import src  # noqa: F401 - 初始化分层包搜索路径
 from src.paths import REPORTS_DIR, STATIC_DIR
 from src.api.access import WorkbenchAccess, _loopback
 from src.api.context import square_auto_publisher, trader, ws_clients
+from src.core.ip_relay import ip_relay
 from src.api import (
     routes_ai,
     routes_market,
     routes_obsidian,
+    routes_proxy,
     routes_risk,
     routes_square,
     routes_strategies,
@@ -47,9 +49,14 @@ from src.api.routes_strategies import (
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    # 升级前已熔断时由部署者显式传入。先恢复锁定，再启动后台任务。
+    if os.getenv("AETHER_CARRY_BREAKER") == "1":
+        trader.auto_trade = False
+        trader.risk.trip_circuit_breaker("升级前已有通讯熔断，请核实交易所 API 权限和持仓同步后再人工解除")
     trader_task = asyncio.create_task(trader.start())
     pub_task = asyncio.create_task(square_auto_publisher.start())
     yield
+    await ip_relay.stop()
     await square_auto_publisher.stop()
     await trader.stop()
     for task in (trader_task, pub_task):
@@ -67,13 +74,33 @@ app = FastAPI(
 app.add_middleware(WorkbenchAccess)
 
 
+_HTML_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
+@app.middleware("http")
+async def _no_stale_frontend_cache(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith(".html"):
+        for k, v in _HTML_NO_CACHE_HEADERS.items():
+            response.headers[k] = v
+    elif path.startswith("/static/") and path.endswith((".css", ".js")):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
+
 @app.get("/", include_in_schema=False)
 async def index():
-    return FileResponse(str(STATIC_DIR / "index.html"))
+    return FileResponse(str(STATIC_DIR / "index.html"), headers=_HTML_NO_CACHE_HEADERS)
 
 
 for _router_mod in (
     routes_market,
+    routes_proxy,
     routes_trading,
     routes_risk,
     routes_ai,

@@ -30,6 +30,13 @@ async def get_ai_reviews():
     }
 
 
+@router.get("/api/ai/habit_profile")
+async def get_ai_habit_profile(force: bool = False):
+    """基于历史真实实盘成交与当前持仓，返回个人交易习惯与波段止盈校准画像。"""
+    t = get_trader()
+    return {"ok": True, "profile": t.get_habit_profile(force=force)}
+
+
 @router.get("/api/typesafe/status")
 async def get_typesafe_status():
     """获取 TypeSafe Jev 决策引擎运行状态与审查历史"""

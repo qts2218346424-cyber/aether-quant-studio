@@ -2855,7 +2855,7 @@ async function openSettings() {
                 <div class="settings-section" style="margin-bottom:0;background:rgba(255,255,255,0.02)">
                   <div class="settings-section-title"><span data-i18n="execution">${tr('execution')}</span></div>
                   <div class="settings-grid">
-                    <div class="settings-toggle"><input id="set-isolated-margin" type="checkbox" ${String(execution.margin_mode || 'ISOLATED').toUpperCase()==='ISOLATED'?'checked':''}><label data-i18n="isolatedMargin">${tr('isolatedMargin')}</label></div>
+                    <div class="settings-toggle"><input id="set-isolated-margin" type="checkbox" ${String(execution.margin_mode || 'CROSSED').toUpperCase()==='ISOLATED'?'checked':''}><label data-i18n="isolatedMargin">${tr('isolatedMargin')}</label></div>
                     <div class="settings-field"><label data-i18n="minNotionalBuffer">${tr('minNotionalBuffer')}</label><input id="set-min-notional-buffer" type="number" min="0" max="10" step=".5" value="${Number(execution.min_notional_buffer_pct ?? 2)}"></div>
                     <div class="settings-field"><label data-i18n="maxNotionalOvershoot">${tr('maxNotionalOvershoot')}</label><input id="set-max-notional-overshoot" type="number" min="0" max="50" step="1" value="${Number(execution.max_notional_overshoot_pct ?? 18)}"></div>
                     <div class="settings-field"><label data-i18n="maxPositions">${tr('maxPositions')}</label><input id="set-max-pos" type="number" min="1" max="10" value="${Number(risk.max_positions ?? 3)}"></div>

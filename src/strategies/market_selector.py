@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections import Counter
 from datetime import datetime
@@ -11,6 +12,12 @@ from typing import Any
 import numpy as np
 
 from strategy import calc_atr, calc_ema, detect_main_force_intent
+from src.strategies.opportunity_detectors import (
+    SETUP_TYPES,
+    TIER_MIN_ATR_PCT,
+    TickerAnomalyTracker,
+    detect_best_opportunity,
+)
 
 CORE_TIER1_SYMBOLS: frozenset[str] = frozenset({
     "BTCUSDT",
@@ -362,6 +369,7 @@ class MarketSelector:
     def __init__(self, cfg: dict[str, Any] | None = None):
         self.cfg = cfg or {}
         self._regime_cache: dict[str, Any] | None = None
+        self._anomaly_tracker = TickerAnomalyTracker()
 
     def update_config(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg or {}
@@ -378,15 +386,20 @@ class MarketSelector:
         smart_money: dict[str, Any] | None = None,
         intent_info: dict[str, Any] | None = None,
         min_ready_score: float = 62.0,
+        setup_type: str = "",
     ) -> dict[str, Any]:
         """计算 0~100 五维加权选币分及 READY / WATCH / AVOID 可执行级别。"""
         side = "LONG" if str(direction).upper() == "LONG" else "SHORT"
         dir_sign = 1.0 if side == "LONG" else -1.0
+        is_overextended_short = setup_type == "OVEREXTENDED_SHORT" and side == "SHORT"
 
-        # 1. 大盘契合度 (0~100)
+        # 1. 大盘契合度 (0~100)：允许「高位滞涨空」在大盘多头趋势中挖掘超买见顶做空
         r_name = regime.get("regime", "UNKNOWN")
         allow_dir = regime.get("allow_long", True) if side == "LONG" else regime.get("allow_short", True)
-        if r_name == "BULL_TREND":
+        if is_overextended_short:
+            allow_dir = True
+            regime_fit = 76.0 if r_name == "BULL_TREND" else 88.0
+        elif r_name == "BULL_TREND":
             regime_fit = 92.0 if side == "LONG" else 22.0
         elif r_name == "BEAR_TREND":
             regime_fit = 92.0 if side == "SHORT" else 22.0
@@ -403,13 +416,18 @@ class MarketSelector:
             aligned_tech = min(100.0, aligned_tech + 12.0)
         trend_structure = round(aligned_tech, 1)
 
-        # 3. 相对 BTC 强度 (0~100): 做多奖领涨，做空奖弱势
-        directional_rs = _safe_float(rs_info.get("rs_vs_btc"), 0.0) * dir_sign
-        relative_strength = round(max(10.0, min(100.0, 55.0 + directional_rs * 9.0)), 1)
+        # 3. 相对 BTC 强度 (0~100): 做多奖领涨；高位滞涨空看重超额涨幅过热
+        if is_overextended_short:
+            relative_strength = round(max(55.0, min(95.0, 62.0 + max(0.0, _safe_float(rs_info.get("rs_vs_btc"), 0.0)) * 5.0)), 1)
+        else:
+            directional_rs = _safe_float(rs_info.get("rs_vs_btc"), 0.0) * dir_sign
+            relative_strength = round(max(10.0, min(100.0, 55.0 + directional_rs * 9.0)), 1)
 
-        # 4. 入场位置健康度 (0~100): 防追高与主力意图配合
+        # 4. 入场位置健康度 (0~100): 高位滞涨空偏离越大反抽挂空盈亏比越好
         chase_risk = chase_info.get("chase_risk", "LOW")
-        if chase_risk == "LOW":
+        if is_overextended_short:
+            entry_quality = 84.0
+        elif chase_risk == "LOW":
             entry_quality = 82.0 + (8.0 if chase_info.get("score_adjustment", 0) > 0 else 0.0)
         elif chase_risk == "MEDIUM":
             entry_quality = 58.0
@@ -455,9 +473,9 @@ class MarketSelector:
         )
 
         ready_threshold = min_ready_score + _safe_float(regime.get("min_score_delta"), 0.0)
-        if not allow_dir and r_name in ("BULL_TREND", "BEAR_TREND"):
+        if not allow_dir and r_name in ("BULL_TREND", "BEAR_TREND") and not is_overextended_short:
             actionable = "AVOID"
-        elif selection_score >= ready_threshold and chase_risk != "HIGH":
+        elif selection_score >= ready_threshold and (chase_risk != "HIGH" or is_overextended_short):
             actionable = "READY"
         elif selection_score >= 48.0:
             actionable = "WATCH"
@@ -482,9 +500,9 @@ class MarketSelector:
         eth_1h: list[Any] = []
         try:
             res = await asyncio.gather(
-                client.get_klines("BTCUSDT", "1h", 120),
+                client.get_klines("BTCUSDT", "2h", 120),
                 client.get_klines("BTCUSDT", "4h", 100),
-                client.get_klines("ETHUSDT", "1h", 60),
+                client.get_klines("ETHUSDT", "2h", 60),
                 return_exceptions=True,
             )
             if not isinstance(res[0], Exception) and isinstance(res[0], list):
@@ -603,18 +621,62 @@ class MarketSelector:
                 continue
             candidates.append((sym, qv, price, chg, tier, t))
 
-        # 主流币与高流动性标的优先排序（TIER_1/2 优先，成交额加权）
+        # 全市场 300+ 合约零额外权重异动初筛快照
+        anomaly_scores = self._anomaly_tracker.record_and_score(
+            tickers, btc_change_24h=btc_change_24h
+        )
+
+        # 主流币与刚启动/温和领涨标的均衡抽样（不再用 24h 暴涨末班车霸榜）
         tier_rank = {"TIER_1_CORE": 3, "TIER_2_LIQUID": 2, "TIER_3_ALT": 1}
-        candidates.sort(key=lambda x: (tier_rank.get(x[4], 0), x[1]), reverse=True)
-        candidate_scan_limit = max(limit, int(market_selection.get("candidate_scan_limit", 80)))
-        top = candidates[:min(len(candidates), candidate_scan_limit)]
+        candidates.sort(
+            key=lambda x: (
+                tier_rank.get(x[4], 0) * 14.0
+                + _safe_float((anomaly_scores.get(x[0]) or {}).get("pre_score"), 0.0)
+            ),
+            reverse=True,
+        )
+        raw_scan_limit = int(market_selection.get("candidate_scan_limit", 36))
+        candidate_scan_limit = min(45, max(limit, raw_scan_limit))
+        t1 = [c for c in candidates if c[4] == "TIER_1_CORE"][:15]
+        t23 = [c for c in candidates if c[4] != "TIER_1_CORE"][:max(10, candidate_scan_limit - len(t1))]
+        top = (t1 + t23)[:min(len(candidates), candidate_scan_limit)]
         scan_rejections: Counter = Counter()
+        rate_limit_error: list[str] = []
+
+        if getattr(trader.client, "is_rate_limited", None) and trader.client.is_rate_limited():
+            rem = trader.client.rate_limit_remaining_sec()
+            return {
+                "error": f"币安行情 API 限流冷却中（预计约 {rem} 秒后自动恢复），请稍后再刷新扫描",
+                "balance": round(balance, 2),
+                "account_warning": account_warning,
+                "market_regime": regime,
+                "universe_mode": "ALL_MARKET" if market_selection.get("allow_all_symbols", False) or not allowed_symbols else "WHITELIST",
+                "items": [],
+                "summary": {
+                    "scanned_count": len(top),
+                    "matched_count": 0,
+                    "ready_count": 0,
+                    "watch_count": 0,
+                    "tier_counts": dict(tier_counts),
+                },
+                "scanned_candidate_count": len(top),
+                "rejected_execution_count": 0,
+                "execution_rejections": [],
+                "scan_rejections": {"rate_limited": len(top)},
+                "ts": datetime.now().strftime("%H:%M:%S"),
+            }
 
         bars_per_hour = trader._bars_per_hour()
-        eval_sem = asyncio.Semaphore(8)
+        eval_sem = asyncio.Semaphore(4)
 
         async def eval_one(sym: str, price: float, chg: float, tier: str, ticker: dict[str, Any]):
+            if rate_limit_error or (getattr(trader.client, "is_rate_limited", None) and trader.client.is_rate_limited()):
+                scan_rejections["rate_limited"] += 1
+                return None
             async with eval_sem:
+                if rate_limit_error or (getattr(trader.client, "is_rate_limited", None) and trader.client.is_rate_limited()):
+                    scan_rejections["rate_limited"] += 1
+                    return None
                 try:
                     max_allowed_price = float(market_selection.get("max_price", 250000.0))
                     if price > max_allowed_price:
@@ -644,14 +706,103 @@ class MarketSelector:
 
                     result = trader.strategy.evaluate(closes, highs, lows, volumes, htf_closes=htf_closes)
                     technical_signal = trader._technical_recommendation_signal(result)
-                    if technical_signal == 0:
-                        scan_rejections["technical_signal_veto"] += 1
-                        return None
-
                     score = float(result["score"])
                     ind = result["indicators"]
                     atr = float(ind.get("atr") or 0)
+                    if atr <= 0:
+                        atr_arr = calc_atr(highs, lows, closes, 14)
+                        atr = float(atr_arr[-1]) if len(atr_arr) and not np.isnan(atr_arr[-1]) else 0.0
                     atr_pct = atr / price * 100 if price else 0.0
+
+                    # 动态分层 ATR 门槛（15m 下主流币 0.25% 即可参与，不再误杀 BTC/ETH/SOL）
+                    vol_recent = float(np.mean(volumes[-3:]))
+                    vol_base = float(np.mean(volumes[-50:])) if len(volumes) >= 50 else float(np.mean(volumes))
+                    vol_surge = round(vol_recent / vol_base, 2) if vol_base > 0 else 1.0
+                    if market_selection.get("enabled", True):
+                        cfg_min_atr = float(market_selection.get("min_atr_pct", 0.45))
+                        tier_min_atr = TIER_MIN_ATR_PCT.get(tier, 0.75)
+                        effective_min_atr = min(cfg_min_atr, tier_min_atr)
+                        max_atr_pct = float(market_selection.get("max_atr_pct", 0) or 0)
+                        min_vol_surge = float(market_selection.get("min_vol_surge", 0.2))
+                        if atr_pct < effective_min_atr:
+                            scan_rejections["atr_below_minimum"] += 1
+                            return None
+                        if max_atr_pct > 0 and atr_pct > max_atr_pct:
+                            scan_rejections["atr_above_maximum"] += 1
+                            return None
+                        if vol_surge < min_vol_surge:
+                            scan_rejections["volume_surge_below_minimum"] += 1
+                            return None
+
+                    ema21_val = float(ind.get("ema21") or calc_ema(closes, 21)[-1])
+                    sr_dict = {
+                        "support": ind.get("sr_support"),
+                        "resistance": ind.get("sr_resistance"),
+                    }
+                    rs_info = compute_relative_strength(
+                        closes, btc_closes, change_24h=chg, btc_change_24h=btc_change_24h, bars_per_hour=bars_per_hour
+                    )
+                    best_setup, all_setups = detect_best_opportunity(
+                        closes=closes,
+                        highs=highs,
+                        lows=lows,
+                        volumes=volumes,
+                        htf_closes=htf_closes,
+                        atr=atr,
+                        ema21=ema21_val,
+                        sr=sr_dict,
+                        rs_info=rs_info,
+                        regime=regime,
+                        opens=opens,
+                        rsi_val=_safe_float(ind.get("rsi"), 50.0) if ind.get("rsi") is not None else None,
+                        change_24h=chg,
+                    )
+
+                    # 解耦左右互搏：即使老策略因趋势/反转对冲返回 0，只要命中任一独立赛道即保留！
+                    if technical_signal == 0 and best_setup is None:
+                        scan_rejections["no_setup_matched"] += 1
+                        return None
+
+                    if best_setup is not None:
+                        side_en = best_setup["side_en"]
+                        setup_type = best_setup["setup_type"]
+                        setup_label = best_setup["setup_label"]
+                        setup_stage = best_setup["stage"]
+                        trigger_price = best_setup["trigger_price"]
+                        setup_reason = best_setup["reason"]
+                        setup_entry_zone = best_setup["entry_zone"]
+                        dir_sign = 1.0 if side_en == "LONG" else -1.0
+                        # 使用赛道独立强度作为有效技术分，避开老策略内部打架
+                        effective_score = max(
+                            abs(score) if score * dir_sign > 0 else 0.0,
+                            float(best_setup["strength"]) * (0.95 if setup_stage == "READY" else 0.80),
+                        ) * dir_sign
+                        if setup_type in ("TREND_PULLBACK", "OVEREXTENDED_SHORT"):
+                            effective_score = max(-100.0, min(100.0, effective_score + 6.0 * dir_sign))
+                        score = effective_score
+                    else:
+                        if score * technical_signal <= 0:
+                            scan_rejections["technical_direction_conflict"] += 1
+                            return None
+                        side_en = "LONG" if technical_signal > 0 else "SHORT"
+                        # 禁止老策略兜底分支在均线空头排列 + 高周期空头时逆势左侧抄底
+                        if side_en == "LONG":
+                            _e21 = float(calc_ema(closes, 21)[-1])
+                            _e55 = float(calc_ema(closes, 55)[-1])
+                            _htf_bear = (
+                                htf_closes is not None
+                                and len(htf_closes) >= 21
+                                and float(htf_closes[-1]) < float(calc_ema(htf_closes, 21)[-1])
+                            )
+                            if _e21 < _e55 and _htf_bear:
+                                scan_rejections["downtrend_knife_catch_blocked"] += 1
+                                return None
+                        setup_type = "MULTI_FACTOR"
+                        setup_label = SETUP_TYPES["MULTI_FACTOR"]
+                        setup_stage = "READY"
+                        trigger_price = round(price, 8)
+                        setup_reason = result["reason"]
+                        setup_entry_zone = ""
 
                     intent_info = detect_main_force_intent(closes, highs, lows, volumes, opens, atr)
                     intent = intent_info["intent"]
@@ -671,33 +822,10 @@ class MarketSelector:
                             score += 12
                             result["factors"].append(f"疑似主力{intent}({intent_conf}%),压制做空(+12)")
 
-                    vol_recent = float(np.mean(volumes[-3:]))
-                    vol_base = float(np.mean(volumes[-50:])) if len(volumes) >= 50 else float(np.mean(volumes))
-                    vol_surge = round(vol_recent / vol_base, 2) if vol_base > 0 else 1.0
-                    if market_selection.get("enabled", True):
-                        min_atr_pct = float(market_selection.get("min_atr_pct", 0.8))
-                        max_atr_pct = float(market_selection.get("max_atr_pct", 0) or 0)
-                        min_vol_surge = float(market_selection.get("min_vol_surge", 0.2))
-                        if atr_pct < min_atr_pct:
-                            scan_rejections["atr_below_minimum"] += 1
-                            return None
-                        if max_atr_pct > 0 and atr_pct > max_atr_pct:
-                            scan_rejections["atr_above_maximum"] += 1
-                            return None
-                        if vol_surge < min_vol_surge:
-                            scan_rejections["volume_surge_below_minimum"] += 1
-                            return None
-
-                    if score * technical_signal <= 0:
-                        scan_rejections["technical_direction_conflict"] += 1
-                        return None
-
-                    side_en = "LONG" if technical_signal > 0 else "SHORT"
-                    ema21_val = float(ind.get("ema21") or calc_ema(closes, 21)[-1])
                     chase_info = evaluate_chase_risk(closes, ema21_val, atr, side_en)
-                    rs_info = compute_relative_strength(
-                        closes, btc_closes, change_24h=chg, btc_change_24h=btc_change_24h, bars_per_hour=bars_per_hour
-                    )
+                    if setup_entry_zone:
+                        chase_info = dict(chase_info)
+                        chase_info["entry_zone"] = setup_entry_zone
                     htf_aligned = bool(
                         htf_closes is not None
                         and (
@@ -715,6 +843,7 @@ class MarketSelector:
                         chase_info=chase_info,
                         smart_money=None,
                         intent_info=intent_info,
+                        setup_type=setup_type,
                     )
 
                     price_change_1h = trader._series_change(closes, bars_per_hour)
@@ -754,11 +883,20 @@ class MarketSelector:
                     except Exception:
                         pass
 
+                    anom = anomaly_scores.get(sym) or {}
                     return {
                         "symbol": sym,
                         "tier": tier,
                         "tier_label": TIER_LABELS.get(tier, tier),
-                        "side": "做多" if score > 0 else "做空",
+                        "setup_type": setup_type,
+                        "setup_label": setup_label,
+                        "setup_stage": setup_stage,
+                        "trigger_price": trigger_price,
+                        "setup_reason": setup_reason,
+                        "matched_setups": [s["setup_label"] for s in all_setups] if all_setups else [setup_label],
+                        "short_ret_pct": anom.get("short_ret_pct", 0.0),
+                        "vol_accel": anom.get("vol_accel", 1.0),
+                        "side": "做多" if side_en == "LONG" else "做空",
                         "side_en": side_en,
                         "score": round(score, 1),
                         "abs_score": abs(round(score, 1)),
@@ -805,12 +943,18 @@ class MarketSelector:
                         "tp1": tp1,
                         "tp2": tp2,
                         "tp3": tp3,
-                        "reason": result["reason"],
-                        "factors": list(result["factors"]) + [f"大盘定调:{regime['label']}", f"相对BTC:{rs_info['rs_label']}({rs_info['rs_vs_btc']:+.2f}%)"],
+                        "reason": setup_reason or result["reason"],
+                        "factors": list(result["factors"]) + [f"赛道:{setup_label}({setup_stage})", f"大盘定调:{regime['label']}", f"相对BTC:{rs_info['rs_label']}({rs_info['rs_vs_btc']:+.2f}%)"],
                         "recent_closes": [round(float(v), 8) for v in closes[-30:]],
                     }
-                except Exception:
-                    scan_rejections["evaluation_error"] += 1
+                except Exception as exc:
+                    msg = str(exc)
+                    if "418" in msg or "429" in msg or "RateLimited" in msg:
+                        scan_rejections["rate_limited"] += 1
+                        if not rate_limit_error:
+                            rate_limit_error.append(msg[:180])
+                    else:
+                        scan_rejections["evaluation_error"] += 1
                     return None
 
         results = await asyncio.gather(*[eval_one(s, p, c, tier, t) for s, _, p, c, tier, t in top])
@@ -887,6 +1031,7 @@ class MarketSelector:
                     chase_info=item.pop("_chase_info", {}),
                     smart_money=item.get("smart_money"),
                     intent_info=item.pop("_intent_info", {}),
+                    setup_type=item.get("setup_type", ""),
                 )
                 item["selection_score"] = final_grade["selection_score"]
                 item["score_breakdown"] = final_grade["score_breakdown"]
@@ -900,7 +1045,16 @@ class MarketSelector:
             items = [r for r in items if r.get("actionable") == "READY"]
 
         actionable_rank = {"READY": 3, "WATCH": 2, "AVOID": 1}
-        items.sort(key=lambda x: (actionable_rank.get(x.get("actionable", "AVOID"), 0), x["selection_score"]), reverse=True)
+        setup_stage_rank = {"READY": 2, "SETUP": 1}
+        items.sort(
+            key=lambda x: (
+                actionable_rank.get(x.get("actionable", "AVOID"), 0),
+                1 if x.get("setup_type") in ("TREND_PULLBACK", "OVEREXTENDED_SHORT") else 0,
+                setup_stage_rank.get(x.get("setup_stage", "SETUP"), 0),
+                x["selection_score"],
+            ),
+            reverse=True,
+        )
         items = items[:limit]
 
         leverage_semaphore = asyncio.Semaphore(3)
@@ -1000,11 +1154,14 @@ class MarketSelector:
 
         ready_cnt = sum(1 for it in final_items if it.get("actionable") == "READY")
         watch_cnt = sum(1 for it in final_items if it.get("actionable") == "WATCH")
+        setup_counts: Counter = Counter(it.get("setup_type", "MULTI_FACTOR") for it in final_items)
 
-        return {
+        universe_mode = "ALL_MARKET" if (market_selection.get("allow_all_symbols", False) or not allowed_symbols) else "WHITELIST"
+        resp_payload = {
             "balance": round(balance, 2),
             "account_warning": account_warning,
             "market_regime": regime,
+            "universe_mode": universe_mode,
             "items": final_items,
             "summary": {
                 "scanned_count": len(top),
@@ -1012,6 +1169,8 @@ class MarketSelector:
                 "ready_count": ready_cnt,
                 "watch_count": watch_cnt,
                 "tier_counts": dict(tier_counts),
+                "setup_counts": dict(setup_counts),
+                "anomaly_tracked_count": len(anomaly_scores),
             },
             "scanned_candidate_count": len(top),
             "rejected_execution_count": len(execution_rejections),
@@ -1019,8 +1178,13 @@ class MarketSelector:
             "scan_rejections": dict(scan_rejections),
             "ts": datetime.now().strftime("%H:%M:%S"),
             "note": (
-                f"大盘定调:{regime['label']}({regime['size_multiplier']}x) · "
-                f"24h成交额≥{float(liquidity_cfg.get('min_quote_volume_24h', 3000000))/1e6:.1f}M · "
-                f"五维选币雷达(大盘/趋势/相对强度/位置/聪明钱)"
+                f"找机会引擎v4.0 · 大盘:{regime['label']}({regime['size_multiplier']}x) · "
+                f"异动监控{len(anomaly_scores)}个合约 · 四赛道(趋势回踩/压缩突破/领涨龙头/结构反转)"
             ),
         }
+        if not final_items and (rate_limit_error or scan_rejections.get("rate_limited", 0) > 0):
+            rem = trader.client.rate_limit_remaining_sec() if hasattr(trader.client, "rate_limit_remaining_sec") else 60
+            resp_payload["error"] = f"币安行情 API 限流冷却中（预计约 {rem} 秒后恢复），暂无法完成全市场扫描"
+        elif not final_items and top and scan_rejections.get("evaluation_error", 0) >= len(top):
+            resp_payload["error"] = f"全市场候选评估全部异常（evaluation_error={scan_rejections.get('evaluation_error', 0)}），请检查网络代理或行情接口状态"
+        return resp_payload

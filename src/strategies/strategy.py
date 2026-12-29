@@ -697,30 +697,37 @@ class StrategyEngine:
             final_signal = 1
         elif score <= -short_th:
             final_signal = -1
-        # 突破驱动的信号不受滞后过滤约束(先手本质就是快于趋势确认)
+        # 突破驱动或左侧底部埋伏/顶部做空反转信号不受滞后顺势过滤约束
         breakout_driven = breakout_sig != 0 and final_signal == breakout_sig
+        reversal_driven = final_signal != 0 and (
+            (divergence != 0 and int(np.sign(divergence)) == final_signal)
+            or (swing_pts != 0 and int(np.sign(swing_pts)) == final_signal)
+            or (bb_rej != 0 and int(np.sign(bb_rej)) == final_signal)
+            or (vp_div != 0 and int(np.sign(vp_div)) == final_signal)
+        )
+        bypass_trend_filter = breakout_driven or reversal_driven
 
-        # 高TF趋势必须同向, 否则过滤(逆势单是亏损主因)
-        if final_signal != 0 and s.get("require_htf_align", False):
+        # 高TF趋势同向过滤（仅在配置明确开启且非突破/反转埋伏信号时生效）
+        if final_signal != 0 and not bypass_trend_filter and s.get("require_htf_align", False):
             if htf_trend != 0 and float(np.sign(htf_trend)) != float(np.sign(final_signal)):
                 factors.append("高TF趋势逆向,已过滤")
                 final_signal = 0
 
-        # 顺势模式(只借力不逆势): 主导趋势存在时, 逆趋势信号一律过滤
+        # 顺势模式（默认关闭，允许底部埋伏/顶部做空；如需严格顺势可在配置中开启 require_trend_align）
         dominant = htf_trend if htf_trend != 0 else ribbon
-        if final_signal != 0 and not breakout_driven and s.get("require_trend_align", True) and dominant != 0 \
+        if final_signal != 0 and not bypass_trend_filter and s.get("require_trend_align", False) and dominant != 0 \
                 and float(np.sign(dominant)) != float(np.sign(final_signal)):
             factors.append(f"逆势信号(主导趋势{'多' if dominant > 0 else '空'}),顺势模式已过滤")
             final_signal = 0
 
-        # 支撑/压力空间检查: 压力贴顶不追多, 支撑贴脸不追空(盈亏比不足)
+        # 支撑/压力空间检查: 仅在非突破/非反转埋伏且距离极端贴近 (< 0.2 ATR) 时拦截
         atr_now = float(atr[-1])
-        if not breakout_driven and final_signal == 1 and sr["resistance"] is not None \
-                and (sr["resistance"] - float(closes[-1])) < 0.4 * atr_now:
+        if not bypass_trend_filter and final_signal == 1 and sr["resistance"] is not None \
+                and (sr["resistance"] - float(closes[-1])) < 0.2 * atr_now:
             factors.append("上方压力位过近,上涨空间不足,取消做多")
             final_signal = 0
-        elif not breakout_driven and final_signal == -1 and sr["support"] is not None \
-                and (float(closes[-1]) - sr["support"]) < 0.4 * atr_now:
+        elif not bypass_trend_filter and final_signal == -1 and sr["support"] is not None \
+                and (float(closes[-1]) - sr["support"]) < 0.2 * atr_now:
             factors.append("下方支撑位过近,下跌空间不足,取消做空")
             final_signal = 0
 

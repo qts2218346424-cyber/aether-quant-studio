@@ -509,7 +509,31 @@ body.theme-light .trading-mode-capsule:hover {
 body.theme-light .mode-dropdown-menu {
   background: #ffffff !important;
   border: 1px solid #cbd5e1 !important;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14) !important;
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16) !important;
+}
+body.theme-light .mode-menu-head {
+  border-bottom-color: #e2e8f0 !important;
+  color: #475569 !important;
+}
+body.theme-light .mode-menu-link {
+  background: #eff6ff !important;
+  color: #1d4ed8 !important;
+}
+body.theme-light .mode-opt {
+  color: #1e293b !important;
+}
+body.theme-light .mode-opt small {
+  color: #64748b !important;
+}
+body.theme-light .mode-opt:hover {
+  background: #eff6ff !important;
+  border-color: #bfdbfe !important;
+  color: #1d4ed8 !important;
+}
+body.theme-light .mode-opt.active {
+  background: #ecfdf5 !important;
+  border-color: #86efac !important;
+  color: #047857 !important;
 }
 body.theme-light .mode-menu-item {
   color: #334155 !important;

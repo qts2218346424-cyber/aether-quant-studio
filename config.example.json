@@ -7,35 +7,28 @@
   "symbols": [],
   "live_trading_enabled": false,
   "paper_trading": true,
-  "leverage": 5,
-  "interval": "15m",
+  "leverage": 10,
+  "interval": "2h",
   "risk_preset": "balanced",
   "position_sizing": {
-    "risk_per_trade_pct": 1.25,
-    "max_portfolio_heat_pct": 4.0,
-    "max_leverage": 5,
-    "max_same_direction": 2,
-    "max_positions": 3,
-    "max_daily_loss_pct": 5.0,
-    "max_entry_margin_pct": 25.0
+    "risk_per_trade_pct": 2.5,
+    "max_portfolio_heat_pct": 8.0,
+    "max_leverage": 10,
+    "max_same_direction": 4,
+    "max_positions": 5,
+    "max_daily_loss_pct": 10.0,
+    "max_entry_margin_pct": 40.0
   },
   "strategy": {
-    "avoid_hours": [
-      1,
-      2,
-      11,
-      12,
-      20,
-      23
-    ],
+    "avoid_hours": [],
     "disabled_factors": [],
     "factor_weights": {
       "breakout": 25
     },
-    "signal_threshold": 45,
-    "scan_threshold": 45,
-    "long_threshold": 55,
-    "short_threshold": 50,
+    "signal_threshold": 32,
+    "scan_threshold": 32,
+    "long_threshold": 35,
+    "short_threshold": 35,
     "blacklist": [
       "TAGUSDT",
       "NIGHTUSDT",
@@ -43,19 +36,20 @@
       "BANKUSDT",
       "BLESSUSDT"
     ],
-    "require_htf_align": true,
+    "require_htf_align": false,
+    "require_trend_align": false,
     "smart_money": {
       "enabled": true,
       "score_weight": 18,
       "min_alignment_score": 18,
-      "block_opposite_score": 32,
+      "block_opposite_score": 45,
       "require_confirmation": false,
       "scan_limit": 8
     },
     "liquidity": {
       "enabled": true,
-      "min_quote_volume_24h": 3000000,
-      "max_spread_bps": 8
+      "min_quote_volume_24h": 1500000,
+      "max_spread_bps": 20
     },
     "position_management": {
       "reduce_confidence": 75,
@@ -66,7 +60,7 @@
       "exit_score_threshold": 5,
       "require_htf_reversal": true,
       "holding_mode": "swing",
-      "swing_interval": "1h",
+      "swing_interval": "4h",
       "initial_stop_atr": 2.5,
       "min_stop_pct": 2.2,
       "hard_stop_pct": 6,
@@ -76,8 +70,8 @@
       "trail_after_tp": 1,
       "tp1_atr": 2,
       "tp2_atr": 4,
-      "swing_max_leverage": 6,
-      "max_entry_margin_pct": 25,
+      "swing_max_leverage": 10,
+      "max_entry_margin_pct": 40,
       "max_margin_loss_pct": 45,
       "breakout_fail_exit": true,
       "breakout_fail_count": 2,
@@ -96,13 +90,13 @@
     "market_selection": {
       "enabled": true,
       "max_price": 250000,
-      "min_atr_pct": 1.2,
-      "max_atr_pct": 8,
+      "min_atr_pct": 0.3,
+      "max_atr_pct": 18,
       "min_vol_surge": 0.2,
-      "volatile_loss_count": 2,
-      "volatile_pause_sec": 3600,
+      "volatile_loss_count": 3,
+      "volatile_pause_sec": 900,
       "allow_all_symbols": true,
-      "candidate_scan_limit": 150
+      "candidate_scan_limit": 48
     },
     "add_on_pullback": {
       "enabled": true,
@@ -196,15 +190,19 @@
   "risk": {
     "position_size_pct": 15,
     "entry_margin_multiplier": 1.5,
-    "stop_loss_pct": 1.5,
-    "take_profit_pct": 2.5,
-    "max_daily_loss_pct": 7.5,
-    "max_positions": 3,
-    "max_position_notional_multiple": 6,
-    "max_total_notional_multiple": 8,
-    "symbol_cooldown_sec": 1800,
-    "loss_streak_count": 2,
-    "loss_streak_cooldown_sec": 3600
+    "stop_loss_pct": 2.5,
+    "take_profit_pct": 5.0,
+    "max_daily_loss_pct": 12.0,
+    "max_positions": 6,
+    "max_single_risk_pct": 5.0,
+    "max_portfolio_heat_pct": 10.0,
+    "max_same_direction_positions": 4,
+    "max_leverage_limit": 25,
+    "max_position_notional_multiple": 12,
+    "max_total_notional_multiple": 20,
+    "symbol_cooldown_sec": 300,
+    "loss_streak_count": 4,
+    "loss_streak_cooldown_sec": 900
   },
   "entry_decision_mode": "strategy_direct",
   "typesafe": {
@@ -251,7 +249,7 @@
     "red_packet_hook": ""
   },
   "execution": {
-    "margin_mode": "ISOLATED",
+    "margin_mode": "CROSSED",
     "enforce_margin_mode": true,
     "min_notional_buffer_pct": 2,
     "max_notional_overshoot_pct": 18,
@@ -270,5 +268,79 @@
   "obsidian": {
     "vault_path": "",
     "auto_sync": true
+  },
+  "hybrid_control": {
+    "enabled": true,
+    "action_modes": {
+      "open": "ai_gate",
+      "scale_in": "human_confirm",
+      "scale_out": "rule_auto"
+    },
+    "volatility_tiers": {
+      "normal_max_atr_pct": 4.0,
+      "high_max_atr_pct": 10.0,
+      "tiers": {
+        "normal": {
+          "label": "常规波动",
+          "initial_pct": 0.5,
+          "max_leverage": 10,
+          "min_stop_atr_mult": 1.6,
+          "escalate_to_human": false
+        },
+        "high": {
+          "label": "高波动",
+          "initial_pct": 0.4,
+          "max_leverage": 6,
+          "min_stop_atr_mult": 2.0,
+          "escalate_to_human": false
+        },
+        "extreme": {
+          "label": "极端妖币",
+          "initial_pct": 0.3,
+          "max_leverage": 4,
+          "min_stop_atr_mult": 2.5,
+          "escalate_to_human": false
+        }
+      }
+    },
+    "scaling_plan": {
+      "budget_steps": [0.4, 0.35, 0.25],
+      "max_adds": 2,
+      "require_breakeven_before_add": true
+    },
+    "approval_queue": {
+      "ttl_seconds": 120,
+      "max_price_drift_pct": 1.5,
+      "on_timeout": "reject",
+      "max_pending_items": 10
+    },
+    "distribution_radar": {
+      "enabled": true,
+      "warning_score": 40,
+      "danger_score": 70,
+      "block_long_on_danger": true,
+      "escalate_add_on_warning": true
+    }
+  },
+  "notifications": {
+    "email": {
+      "enabled": false,
+      "smtp_host": "smtp.qq.com",
+      "smtp_port": 465,
+      "use_ssl": true,
+      "username": "",
+      "password": "",
+      "password_env": "SMTP_PASSWORD",
+      "to_emails": [],
+      "subject_prefix": "[苍穹量枢·异动简报]"
+    },
+    "anomaly_digest": {
+      "enabled": true,
+      "schedule_times": ["09:00", "15:00", "21:00"],
+      "urgent_push_on_danger": true,
+      "urgent_cooldown_sec": 14400,
+      "onchain_channels": ["lookonchain", "EmberCN"],
+      "max_scan_symbols": 12
+    }
   }
 }

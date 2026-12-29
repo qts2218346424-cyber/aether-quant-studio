@@ -45,16 +45,19 @@ class StrategyMarginOptimizationTests(unittest.TestCase):
         )
         strategy = cfg["strategy"]
         risk = cfg["risk"]
-        self.assertEqual(strategy["signal_threshold"], 45)
-        self.assertEqual(strategy["scan_threshold"], 45)
-        self.assertEqual(strategy["long_threshold"], 55)
-        self.assertEqual(strategy["short_threshold"], 50)
+        self.assertEqual(strategy["signal_threshold"], 32)
+        self.assertEqual(strategy["scan_threshold"], 32)
+        self.assertEqual(strategy["long_threshold"], 35)
+        self.assertEqual(strategy["short_threshold"], 35)
+        self.assertEqual(strategy["avoid_hours"], [])
+        self.assertFalse(strategy["require_htf_align"])
         self.assertIn("BANKUSDT", strategy["blacklist"])
         self.assertIn("BLESSUSDT", strategy["blacklist"])
         self.assertEqual(risk["entry_margin_multiplier"], 1.5)
-        self.assertEqual(risk["max_positions"], 3)
+        self.assertEqual(risk["max_positions"], 6)
+        self.assertEqual(cfg["execution"]["margin_mode"], "CROSSED")
         self.assertEqual(
-            strategy["position_management"]["max_entry_margin_pct"], 25
+            strategy["position_management"]["max_entry_margin_pct"], 40
         )
 
 

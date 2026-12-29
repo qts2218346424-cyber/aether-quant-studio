@@ -100,12 +100,13 @@ body.theme-light .control-capsule {
 /* Layout & Resizable Panels */
 :root {
   --side-panel-width: 320px;
-  --bottom-panel-height: 150px;
+  --bottom-panel-height: 0px;
   --splitter-size: 6px;
   --bottom-splitter-size: 24px;
 }
 .main {
   flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(240px, 1fr) var(--splitter-size) var(--side-panel-width, 320px);
   grid-template-rows: auto auto var(--splitter-size) minmax(140px, 1fr) var(--bottom-splitter-size, 24px) var(--bottom-panel-height, 150px);

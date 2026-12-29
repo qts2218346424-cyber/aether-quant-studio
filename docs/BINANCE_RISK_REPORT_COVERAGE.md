@@ -77,3 +77,11 @@ reverse proxies on the workbench host.
 Unknown order/position ownership requires operator reconciliation before a
 breaker reset; existing recovery state is retained. No deployment, production
 account, or live exchange was used for verification.
+
+## Main v3.1 ownership integration
+
+Manual live orders stay manual, whether protection is explicitly requested or
+omitted; restart does not adopt existing live holdings. Simulated matching
+positions and grid state remain eligible for offline recovery. Live restart
+restores unresolved write keys only. Emergency automation touches only
+positions proven to be AI-owned in the current process.

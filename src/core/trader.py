@@ -37,12 +37,26 @@ from news_fetcher import NewsFetcher
 from market_sentiment import MarketSentiment
 from ai_committee import AICommittee
 from typesafe_engine import TypeSafeDecisionEngine
-from config import load_config
+from config import load_config, _DEFAULT_HYBRID_CONTROL, _DEFAULT_NOTIFICATIONS, _deep_merge, _is_masked_credential
 from trade_journal import journal
+from src.paths import DATA_DIR
+from src.core.decision_router import (
+    DecisionRouter,
+    ACTION_OPEN,
+    ACTION_SCALE_IN,
+    ACTION_SCALE_OUT,
+    ACTION_RISK_GUARD,
+)
+from src.core.approval_queue import ApprovalQueue
+from src.core.position_boundary import PositionBoundary, boundary, live, serialized
+from src.core.position_sizer import classify_volatility_tier
+from src.strategies.distribution_radar import DistributionRadar
+from src.integrations.onchain_monitor import OnchainAlertFetcher
+from src.integrations.email_notifier import EmailNotifier, build_anomaly_digest_email
 
 
 # 高时间框架映射
-HTF_MAP = {"1m": "5m", "5m": "15m", "15m": "1h", "1h": "4h", "4h": "1d"}
+HTF_MAP = {"1m": "5m", "5m": "15m", "15m": "1h", "30m": "2h", "1h": "4h", "2h": "4h", "4h": "1d", "6h": "1d", "12h": "1d"}
 
 # 每日交易HTML图表报表模板 (__DATA__ 会被替换为报表JSON)
 def _rolling_ma(values: list, period: int) -> list:
@@ -278,13 +292,15 @@ def _exclusive_execution(*, entry, boolean=False):
             if key in busy or (entry and getattr(self, "_entry_in_flight", False)):
                 return False if boolean else {"ok": False, "error": "Conflicting order intent is already in flight"}
             if entry and getattr(self, "trading_mode", "") == "READONLY":
-                return False if boolean else {"ok": False, "error": "READONLY blocks new orders"}
+                return False if boolean else {"ok": False, "error": "只读 (READONLY) blocks new orders"}
             busy.add(key)
             if entry:
                 self._entry_in_flight = True
             try:
                 return await fn(self, symbol, *args, **kwargs)
             finally:
+                if getattr(self, "_live_intents_ready", False) and live(self):
+                    self._checkpoint_live_intents()
                 if getattr(self, '_position_state_ready', False):
                     self._persist_position_state()
                 busy.discard(key)
@@ -298,6 +314,9 @@ class Trader:
     def __init__(self):
         self.cfg = load_config()
         self.client = BinanceFuturesClient(self.cfg)
+        self.position_boundary = PositionBoundary()
+        self.positions_stale = True
+        self._last_positions = []
         self.strategy = StrategyEngine(self.cfg["strategy"])
         self.risk = RiskManager(self.cfg["risk"])
         self.client._allow_entry_now = lambda: (
@@ -323,14 +342,28 @@ class Trader:
         self.news_fetcher = NewsFetcher(self.cfg.get("proxy"))
         self.market_sentiment = MarketSentiment(self.cfg.get("proxy"), self.cfg.get("base_url", "https://fapi.binance.com"))
         self.market_selector = MarketSelector(self.cfg)
+        self.decision_router = DecisionRouter(self.cfg)
+        self.approval_queue = ApprovalQueue(storage_path=DATA_DIR / "pending_approvals.json", cfg=self.cfg)
+        self.distribution_radar = DistributionRadar(self.cfg)
+        self.latest_distribution_reports: dict[str, dict] = {}
+        self.onchain_alerts: dict[str, list[dict]] = {}
+        self.onchain_fetcher = OnchainAlertFetcher(
+            proxy=self.cfg.get("proxy"),
+            channels=(self.cfg.get("notifications") or {}).get("anomaly_digest", {}).get("onchain_channels"),
+        )
+        self.email_notifier = EmailNotifier(self.cfg)
+        self._anomaly_digest_task = None
+        self._digest_sent_slots: set[str] = set()
+        self._urgent_email_sent_at: dict[str, float] = {}
+        self._last_digest_report: dict | None = None
         self.analysis_cache: dict[str, dict] = {}  # symbol -> analysis result
         self.leverage = self.cfg.get("leverage", 10)
         self.symbols = self._normalize_symbols(self.cfg.get("symbols", []))
         self.position_symbols: list[str] = []  # 当前持仓币种(运行时自动检测)
         self.positions_cache: dict[str, dict] = {}  # symbol -> 持仓详情(供AI持仓分析)
-        self.interval = self.cfg.get("interval", "5m")
-        self.htf_interval = HTF_MAP.get(self.interval, "1h")
-        self.swing_interval = self._position_management_cfg().get("swing_interval", "1h")
+        self.interval = self.cfg.get("interval", "2h")
+        self.htf_interval = HTF_MAP.get(self.interval, "4h")
+        self.swing_interval = self._position_management_cfg().get("swing_interval", "4h")
         self.running = False
         self.auto_trade = False
         self.live_trading_enabled = bool(self.cfg.get("live_trading_enabled", False))
@@ -373,6 +406,7 @@ class Trader:
         self._ws_task = None
         self._poll_task = None
         self._funding_task = None
+        self._pending_limit_protections: dict[str, dict] = {}
 
     @staticmethod
     def _number(value, default: float = 0.0) -> float:
@@ -421,6 +455,7 @@ class Trader:
             del self.execution_events[:-100]
 
     @_exclusive_execution(entry=True)
+    @serialized
     async def manual_limit_open(self, symbol: str, side: str,
                                 quantity: float, price: float) -> dict:
         """从图表票据提交一笔明确确认的GTC限价开仓单。"""
@@ -441,8 +476,12 @@ class Trader:
             raise ValueError("price must be greater than zero")
         if hasattr(self, "_trade_symbol_allowed") and not self._trade_symbol_allowed(normalized_symbol):
             raise ValueError(f"symbol {normalized_symbol} is not allowed")
-        if getattr(self, "trading_mode", "") == "READONLY":
+        if live(self) and normalized_symbol in boundary(self).allowed:
+            raise ValueError("该合约已分配给 AI，请选择手动合约")
+        if getattr(self, "trading_mode", "") in ("READONLY", "SHADOW"):
             raise ValueError("系统当前处于只读模式(READONLY)，已物理锁定下单功能")
+        if getattr(getattr(self, "risk", None), "emergency_stopped", False):
+            raise ValueError(f"全局紧急急停生效中（{self.risk.emergency_reason}），请先解除急停")
 
         # 执行层统一硬风控强制校验（支持轻量级无状态单测客户端平滑回退）
         account = await self.client.get_account()
@@ -467,6 +506,8 @@ class Trader:
             raise ValueError(f"执行层硬风控拦截: {gate_reason}")
 
         direction = "LONG" if normalized_side == "BUY" else "SHORT"
+        if getattr(self, "trading_mode", "") == "MICRO_LIVE" and normalized_quantity * normalized_price > 20:
+            raise ValueError("小额实盘单笔名义金额上限为 20 USDT")
         position_side = await self.client._position_side(direction)
         client_order_id = f"web-{uuid.uuid4().hex}"
         order = await self.client.place_limit_order(
@@ -499,6 +540,340 @@ class Trader:
             "status": status,
             "order": order,
         }
+
+    async def recommend_limit_entry(self, symbol: str, side: str = None, interval: str = None) -> dict:
+        """基于 2H（或指定波段周期）走势结构、EMA21、支撑阻力与 ATR，推荐高盈亏比限价挂单价及止盈止损。"""
+        sym = str(symbol or "").strip().upper().replace("/", "")
+        if not sym.endswith("USDT"):
+            sym += "USDT"
+        iv = str(interval or self.interval or "2h").strip()
+        if iv in ("1m", "3m", "5m", "15m"):
+            iv = "2h"  # 推荐挂单优先参考 >=2H 走势图
+        htf_iv = HTF_MAP.get(iv, "4h")
+
+        try:
+            klines_raw, htf_raw, ticker = await asyncio.gather(
+                self.client.get_klines(sym, iv, 120),
+                self.client.get_klines(sym, htf_iv, 80),
+                self.client.get_ticker(sym),
+                return_exceptions=True,
+            )
+            if isinstance(klines_raw, Exception) or not isinstance(klines_raw, list) or len(klines_raw) < 30:
+                return {"ok": False, "error": f"{sym} {iv} K线数据不足，暂时无法计算挂单价"}
+            price = float(ticker["lastPrice"]) if not isinstance(ticker, Exception) and isinstance(ticker, dict) else float(klines_raw[-1][4])
+            if price <= 0:
+                return {"ok": False, "error": "现价无效"}
+
+            closed = self._closed_kline_rows(klines_raw)
+            if len(closed) < 30:
+                closed = klines_raw
+            opens = np.array([float(k[1]) for k in closed], dtype=float)
+            highs = np.array([float(k[2]) for k in closed], dtype=float)
+            lows = np.array([float(k[3]) for k in closed], dtype=float)
+            closes = np.array([float(k[4]) for k in closed], dtype=float)
+            volumes = np.array([float(k[5]) for k in closed], dtype=float)
+
+            htf_closes = None
+            if not isinstance(htf_raw, Exception) and isinstance(htf_raw, list) and len(htf_raw) >= 30:
+                htf_closed = self._closed_kline_rows(htf_raw)
+                htf_closes = np.array([float(k[4]) for k in htf_closed], dtype=float)
+
+            from strategy import calc_ema, calc_rsi, calc_atr
+            e21 = float(calc_ema(closes, 21)[-1])
+            e55 = float(calc_ema(closes, 55)[-1]) if len(closes) >= 55 else e21
+            rsi_arr = calc_rsi(closes, 14)
+            rsi_val = float(rsi_arr[-1]) if np.isfinite(rsi_arr[-1]) else 50.0
+            atr_arr = calc_atr(highs, lows, closes, 14)
+            atr = float(atr_arr[-1]) if np.isfinite(atr_arr[-1]) and atr_arr[-1] > 0 else price * 0.015
+
+            support = float(np.min(lows[-24:]))
+            resistance = float(np.max(highs[-24:]))
+            recent_high = float(np.max(highs[-6:]))
+            recent_low = float(np.min(lows[-6:]))
+
+            req_side = str(side or "").strip().upper()
+            if req_side not in ("LONG", "SHORT"):
+                # 自动判定方向：大涨超买/偏离均线过远优先建议高位挂空；顺势回踩优先顺势挂单
+                dist_atr = (price - e21) / atr if atr > 0 else 0.0
+                if dist_atr >= 1.4 or rsi_val >= 66.0:
+                    req_side = "SHORT"
+                elif e21 < e55 and (htf_closes is None or float(htf_closes[-1]) <= float(calc_ema(htf_closes, 21)[-1])):
+                    req_side = "SHORT"
+                else:
+                    req_side = "LONG"
+
+            tick = await self.client._price_tick(sym)
+            if req_side == "LONG":
+                # 严格低于现价：优先回踩 EMA21 / 近期低点 / 现价 - 0.65 ATR
+                cands = []
+                if e21 < price:
+                    cands.append((e21, "回踩2H EMA21"))
+                if support < price and price - support <= atr * 2.5:
+                    cands.append((support * 1.003, "贴近波段支撑位"))
+                cands.append((price - atr * 0.65, "现价下方0.65ATR接力"))
+                # 选距现价 0.35%~6% 且最接近结构位的一个
+                filtered = [(p, tag) for p, tag in cands if 0.0025 <= (price - p) / price <= 0.08]
+                raw_entry, reason_tag = max(filtered, key=lambda x: x[0]) if filtered else (price - max(atr * 0.5, price * 0.005), "安全回调挂多")
+                raw_entry = min(raw_entry, price - float(tick))
+                sl_raw = min(recent_low * 0.996, raw_entry - atr * 1.8)
+                tp_raw = max(resistance * 0.998, raw_entry + atr * 3.0)
+                if sl_raw >= raw_entry:
+                    sl_raw = raw_entry - atr * 1.5
+                if tp_raw <= raw_entry:
+                    tp_raw = raw_entry + atr * 2.5
+                limit_price = float(self.client._round_price(raw_entry, tick))
+                sl_price = float(self.client._round_price(sl_raw, tick))
+                tp_price = float(self.client._round_price(tp_raw, tick))
+                # 若现价太接近，确保低于现价至少1个tick
+                if limit_price >= price:
+                    limit_price = float(self.client._round_price(price - float(tick), tick))
+            else:
+                # 严格高于现价：大涨高位反抽压力/前高/现价 + 0.65 ATR
+                cands = []
+                if resistance > price and resistance - price <= atr * 2.5:
+                    cands.append((resistance * 0.997, "反抽波段压力位"))
+                if recent_high > price and recent_high - price <= atr * 1.8:
+                    cands.append((recent_high * 0.998, "反抽近6根高点"))
+                if e21 > price:
+                    cands.append((e21, "反抽2H EMA21"))
+                cands.append((price + atr * 0.65, "现价上方0.65ATR高位挂空"))
+                filtered = [(p, tag) for p, tag in cands if 0.0025 <= (p - price) / price <= 0.08]
+                raw_entry, reason_tag = min(filtered, key=lambda x: x[0]) if filtered else (price + max(atr * 0.5, price * 0.005), "高位反抽挂空")
+                raw_entry = max(raw_entry, price + float(tick))
+                sl_raw = max(recent_high * 1.004, raw_entry + atr * 1.8)
+                tp_raw = min(e21 if e21 < raw_entry else raw_entry - atr * 3.0, raw_entry - atr * 2.8)
+                if sl_raw <= raw_entry:
+                    sl_raw = raw_entry + atr * 1.5
+                if tp_raw >= raw_entry:
+                    tp_raw = raw_entry - atr * 2.5
+                limit_price = float(self.client._round_price(raw_entry, tick))
+                sl_price = float(self.client._round_price(sl_raw, tick))
+                tp_price = float(self.client._round_price(tp_raw, tick))
+                if limit_price <= price:
+                    limit_price = float(self.client._round_price(price + float(tick), tick))
+
+            risk = abs(limit_price - sl_price)
+            reward = abs(tp_price - limit_price)
+            rr = round(reward / risk, 2) if risk > 0 else 0.0
+            dist_pct = round((limit_price - price) / price * 100.0, 2)
+            reason = (
+                f"基于 {iv.upper()} 走势（RSI={rsi_val:.0f}，EMA21={e21:.6g}）：{reason_tag}，"
+                f"偏离现价 {dist_pct:+.2f}%，预估盈亏比 {rr:.2f}"
+            )
+            return {
+                "ok": True,
+                "symbol": sym,
+                "side": req_side,
+                "interval": iv,
+                "current_price": price,
+                "limit_price": limit_price,
+                "sl": sl_price,
+                "tp": tp_price,
+                "distance_pct": dist_pct,
+                "risk_reward": rr,
+                "rsi": round(rsi_val, 1),
+                "ema21": round(e21, 8),
+                "atr_pct": round(atr / price * 100.0, 2),
+                "reason": reason,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"计算 AI 推荐挂单价失败: {exc}"}
+
+    @serialized
+    @_exclusive_execution(entry=True)
+    async def place_smart_limit_order(
+        self,
+        symbol: str,
+        side: str,
+        limit_price: float,
+        margin: float,
+        leverage: int,
+        margin_mode: str = "CROSSED",
+        sl: float | None = None,
+        tp: float | None = None,
+    ) -> dict:
+        """一键提交带保证金/杠杆换算的 GTC 限价单；成交后自动补挂 closePosition=true 整仓止盈止损。"""
+        sym = str(symbol or "").strip().upper().replace("/", "")
+        if not sym.endswith("USDT"):
+            sym += "USDT"
+        side_en = str(side or "").strip().upper()
+        if side_en not in ("LONG", "SHORT"):
+            return {"ok": False, "error": "方向必须为 LONG 或 SHORT"}
+        if getattr(self, "trading_mode", "") in ("READONLY", "SHADOW"):
+            return {"ok": False, "error": "当前为只读模式，已锁定下单功能"}
+        if getattr(getattr(self, "risk", None), "emergency_stopped", False):
+            return {"ok": False, "error": f"急停生效中（{self.risk.emergency_reason}），请先解除急停"}
+        if live(self) and sym in boundary(self).allowed:
+            return {"ok": False, "error": "该合约为 AI 专属，请改选手动合约"}
+
+        try:
+            lp = float(limit_price)
+            m = float(margin)
+            lev = max(1, min(125, int(leverage)))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "挂单价、保证金或杠杆格式无效"}
+        if not math.isfinite(lp) or lp <= 0 or not math.isfinite(m) or m < 1:
+            return {"ok": False, "error": "挂单价须 > 0 且保证金须 >= 1 USDT"}
+
+        sl_val = float(sl) if sl is not None and str(sl).strip() != "" and float(sl) > 0 else None
+        tp_val = float(tp) if tp is not None and str(tp).strip() != "" and float(tp) > 0 else None
+        is_long = side_en == "LONG"
+        if sl_val is not None and not (sl_val < lp if is_long else sl_val > lp):
+            return {"ok": False, "error": "止损价应位于挂单价的防守侧"}
+        if tp_val is not None and not (tp_val > lp if is_long else tp_val < lp):
+            return {"ok": False, "error": "止盈价应位于挂单价的盈利侧"}
+
+        if getattr(self, "trading_mode", "") == "MICRO_LIVE" and (lev > 3 or m * lev > 20):
+            return {"ok": False, "error": "小额实盘限 3×、名义金额 20 USDT"}
+
+        try:
+            tick = await self.client._price_tick(sym)
+            lp_norm = float(self.client._round_price(lp, tick))
+            step, min_qty, max_qty, min_notional = await self.client._quantity_rule(sym)
+            budget = Decimal(str(m)) * Decimal(str(lev))
+            px_d = Decimal(str(lp_norm))
+            qty_d = (budget / px_d / step).to_integral_value(rounding=ROUND_DOWN) * step
+            if qty_d <= 0 or qty_d < min_qty or qty_d * px_d < min_notional:
+                min_q = (max(min_notional / px_d, min_qty) / step).to_integral_value(rounding=ROUND_UP) * step
+                need_m = (min_q * px_d / Decimal(str(lev))).quantize(Decimal(".01"), rounding=ROUND_UP)
+                return {"ok": False, "error": f"名义金额低于交易所最小要求，{lev}× 至少需保证金 {need_m} USDT"}
+            if max_qty > 0 and qty_d > max_qty:
+                return {"ok": False, "error": "数量超过交易所单笔上限"}
+            qty = float(qty_d)
+
+            if live(self):
+                sampled_at = time.time()
+                ticker = await self.client.get_ticker(sym)
+                mark = float(ticker["lastPrice"])
+                if not math.isfinite(mark) or mark <= 0:
+                    return {"ok": False, "error": "Invalid market quote"}
+                eff_lev, _ = await self.client.clamp_leverage(sym, lev)
+                if eff_lev != lev:
+                    return {"ok": False, "error": f"杠杆超过该合约上限 {eff_lev}×"}
+                acc = await self.client.get_account()
+                positions = await self.client.get_positions()
+                allowed, risk_leverage, reason, _ = self.risk.check_execution_risk_gate(
+                    sym, side_en, lp_norm, qty, lev, float(acc["totalWalletBalance"]), positions,
+                    sl_price=sl_val, data_last_updated_ts=sampled_at, is_force=True,
+                )
+                if not allowed or risk_leverage != lev:
+                    return {"ok": False, "error": reason or "Leverage exceeds risk limit"}
+                avail = Decimal(str(acc.get("availableBalance", 0)))
+                need = qty_d * px_d / Decimal(str(lev))
+                if avail < need:
+                    return {"ok": False, "error": f"可用余额不足（需 {need:.2f} U，可用 {avail:.2f} U）"}
+                try:
+                    mm = "ISOLATED" if str(margin_mode).upper() == "ISOLATED" else "CROSSED"
+                    await self.client.set_margin_type(sym, mm)
+                except Exception:
+                    pass
+                await self.client.set_leverage(sym, lev)
+
+            order_side = "BUY" if is_long else "SELL"
+            pos_side = await self.client._position_side(side_en)
+            cid = f"lim-{sym[:8]}-{int(time.time() * 1000) % 1000000}"
+            order = await self.client.place_limit_order(sym, order_side, pos_side, qty, lp_norm, cid)
+            oid = str(order.get("orderId") or "")
+            status = str(order.get("status") or "UNKNOWN").upper()
+
+            if (sl_val is not None or tp_val is not None) and oid:
+                if status == "FILLED" and live(self):
+                    await self._place_protective_orders(sym, side_en, sl_val, tp_val, manual_qty=qty)
+                else:
+                    self._pending_limit_protections[oid] = {
+                        "order_id": oid,
+                        "symbol": sym,
+                        "side": side_en,
+                        "sl": sl_val,
+                        "tp": tp_val,
+                        "qty": qty,
+                        "price": lp_norm,
+                        "created_at": time.time(),
+                    }
+
+            self._record_execution_event(
+                "SMART_LIMIT_OPEN",
+                "success" if status in ("NEW", "PARTIALLY_FILLED", "FILLED") else "failed",
+                sym, side_en, reason="AI限价挂单", order_id=oid,
+                requested_qty=qty, requested_price=lp_norm, exchange_status=status,
+            )
+            return {
+                "ok": True,
+                "order_id": oid,
+                "symbol": sym,
+                "side": side_en,
+                "limit_price": lp_norm,
+                "qty": qty,
+                "leverage": lev,
+                "notional": round(qty * lp_norm, 2),
+                "margin": round(qty * lp_norm / lev, 2),
+                "sl": sl_val,
+                "tp": tp_val,
+                "status": status,
+                "protection_armed": bool(sl_val is not None or tp_val is not None),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"提交限价挂单失败: {exc}"}
+
+    async def list_open_limit_orders(self, symbol: str | None = None) -> dict:
+        """查询交易所当前未成交的限价挂单。"""
+        try:
+            if not live(self) or self.client.paper_trading:
+                return {"ok": True, "orders": []}
+            rows = await self.client.get_open_orders(symbol)
+            out = []
+            for r in (rows if isinstance(rows, list) else []):
+                oid = str(r.get("orderId") or "")
+                pending = self._pending_limit_protections.get(oid) or {}
+                out.append({
+                    "order_id": oid,
+                    "symbol": str(r.get("symbol") or ""),
+                    "side": str(r.get("side") or ""),
+                    "position_side": str(r.get("positionSide") or ""),
+                    "type": str(r.get("type") or ""),
+                    "price": float(r.get("price") or 0),
+                    "qty": float(r.get("origQty") or 0),
+                    "executed_qty": float(r.get("executedQty") or 0),
+                    "status": str(r.get("status") or ""),
+                    "sl": pending.get("sl"),
+                    "tp": pending.get("tp"),
+                })
+            return {"ok": True, "orders": out}
+        except Exception as exc:
+            return {"ok": False, "orders": [], "error": f"查询限价挂单失败: {exc}"}
+
+    async def cancel_limit_order(self, symbol: str, order_id: str | int) -> dict:
+        sym = str(symbol or "").strip().upper().replace("/", "")
+        oid = str(order_id or "").strip()
+        if not sym or not oid:
+            return {"ok": False, "error": "缺少 symbol 或 order_id"}
+        try:
+            res = await self.client.cancel_order(sym, order_id=int(oid))
+            self._pending_limit_protections.pop(oid, None)
+            return {"ok": True, "symbol": sym, "order_id": oid, "result": res}
+        except Exception as exc:
+            return {"ok": False, "error": f"撤单失败: {exc}"}
+
+    async def _sync_pending_limit_protections(self) -> None:
+        """检测已挂限价单是否成交，成交后立即补挂交易所侧 closePosition=true 整仓止盈止损。"""
+        if not getattr(self, "_pending_limit_protections", None) or not live(self):
+            return
+        for oid, item in list(self._pending_limit_protections.items()):
+            try:
+                order = await self.client.get_order(item["symbol"], order_id=int(oid))
+                status = str(order.get("status") or "").upper()
+                if status == "FILLED":
+                    filled_qty = float(order.get("executedQty") or item.get("qty") or 0)
+                    await self._place_protective_orders(
+                        item["symbol"], item["side"], item.get("sl"), item.get("tp"),
+                        manual_qty=filled_qty if filled_qty > 0 else item.get("qty"),
+                    )
+                    self._pending_limit_protections.pop(oid, None)
+                    print(f"[限价单成交保护] {item['symbol']} {item['side']} order={oid} 已成交，已自动挂载整仓 SL={item.get('sl')} TP={item.get('tp')}")
+                elif status in ("CANCELED", "EXPIRED", "REJECTED"):
+                    self._pending_limit_protections.pop(oid, None)
+            except Exception as exc:
+                print(f"[限价单成交保护] 检查 {oid} 异常: {exc}")
 
     async def _open_position_maker_first(self, symbol: str, side: str,
                                          position_side: str, qty: float,
@@ -541,6 +916,9 @@ class Trader:
                 (Decimal(str(limit_price)) / Decimal(str(tick))).quantize(
                     Decimal("1"), rounding=ROUND_DOWN if side == "BUY" else ROUND_UP)
                 * Decimal(str(tick)))
+            if live(self):
+                await boundary(self).require_flat(self, symbol)
+                position_side = await self.client._position_side(position_side)
             cid = f"mkr-{uuid.uuid4().hex}"
             submitted = True
             order = await self.client.place_limit_order(
@@ -553,9 +931,13 @@ class Trader:
                 return order
             # 未成交: 轮询等待
             oid = order.get("orderId")
+            if live(self) and not oid:
+                raise ValueError("限价单缺少订单 ID")
             deadline = time.time() + wait
             while time.time() < deadline:
                 await asyncio.sleep(1)
+                if live(self) and (not self.auto_trade or self.risk.emergency_stopped):
+                    break
                 try:
                     cur = await self.client.get_order(symbol, order_id=oid)
                     st = str(cur.get("status", "")).upper()
@@ -632,7 +1014,7 @@ class Trader:
 
     def _execution_cfg(self) -> dict:
         defaults = {
-            "margin_mode": "ISOLATED",
+            "margin_mode": "CROSSED",
             "enforce_margin_mode": True,
             "min_notional_buffer_pct": 2,
             "max_notional_overshoot_pct": 15,
@@ -667,17 +1049,44 @@ class Trader:
         base_notional = max(float(min_notional), base_margin * max(1.0, float(leverage)))
         return base_notional * self._entry_margin_multiplier()
 
-    async def _prepare_new_position(self, symbol: str, leverage: int | float | None = None):
-        """Apply configured margin mode and leverage before a new order; never touches existing positions."""
+    async def _prepare_new_position(
+        self,
+        symbol: str,
+        leverage: int | float | None = None,
+        margin_mode: str | None = None,
+        has_open_position: bool = False,
+    ):
+        """Apply configured margin mode and leverage before a new order; never fails on existing positions."""
+        if not getattr(self, "live_trading_enabled", False) or getattr(self, "paper_trading", True):
+            if leverage:
+                try:
+                    return await self.client.clamp_leverage(symbol, leverage)
+                except Exception:
+                    req = max(1, int(float(leverage)))
+                    return min(req, 125), 125
+            return None, None
         execution = self._execution_cfg()
-        if execution.get("enforce_margin_mode", True):
-            margin_mode = str(execution.get("margin_mode", "ISOLATED")).upper()
+        target_margin_mode = str(margin_mode or execution.get("margin_mode", "CROSSED")).upper()
+        if target_margin_mode not in ("CROSSED", "ISOLATED"):
+            target_margin_mode = "CROSSED"
+        should_set_margin = (margin_mode is not None) or bool(execution.get("enforce_margin_mode", True))
+        if should_set_margin and not has_open_position:
             try:
-                await self.client.set_margin_type(symbol, margin_mode)
+                await self.client.set_margin_type(symbol, target_margin_mode)
             except Exception as exc:
-                # Binance uses -4046 when the requested margin mode is already active.
-                if "-4046" not in str(exc) and "No need to change margin type" not in str(exc):
+                msg = str(exc)
+                # 已经是目标模式，或交易所提示已有持仓/挂单无法切换时，沿用交易所现有模式不阻断下单
+                ignorable = (
+                    "-4046" in msg
+                    or "-4047" in msg
+                    or "-4048" in msg
+                    or "-4067" in msg
+                    or "No need to change margin type" in msg
+                    or "cannot be changed if there exists" in msg
+                )
+                if not ignorable:
                     raise RuntimeError(f"margin mode setup failed for {symbol}: {exc}") from exc
+                print(f"[保证金模式] {symbol} 沿用交易所当前模式（跳过切换至 {target_margin_mode}）: {msg}")
         if leverage:
             effective_leverage, max_leverage = await self.client.clamp_leverage(symbol, leverage)
             await self.client.set_leverage(symbol, effective_leverage)
@@ -1095,6 +1504,7 @@ class Trader:
                 if amt != 0:
                     open_pos.append({
                         "symbol": p["symbol"],
+                        "owner": "AI" if live(self) and boundary(self).matches(p) else "PROTECTED",
                         "side": "LONG" if amt > 0 else "SHORT",
                         "qty": abs(amt),
                         "entry_price": float(p["entryPrice"]),
@@ -1106,12 +1516,17 @@ class Trader:
             self._position_snapshot_valid = True
             self.position_symbols = [p["symbol"] for p in open_pos]
             self.positions_cache = {p["symbol"]: p for p in open_pos}
+            self.positions_stale = False
+            self._last_positions = open_pos
             return open_pos
         except Exception as e:
             print(f"[Trader] 拉取持仓失败: {e}")
             self._position_snapshot_valid = False
             self.risk.trip_circuit_breaker("Exchange position snapshot unavailable")
-            return list(self.positions_cache.values())
+            self.positions_stale = True
+            return list(getattr(self, "_last_positions", self.positions_cache.values()))
+            self.positions_stale = True
+            return list(getattr(self, "_last_positions", []))
 
     def _seed_daily_risk_from_journal(self):
         """Restore bot-only day PnL so the daily loss gate survives service restarts."""
@@ -1142,22 +1557,17 @@ class Trader:
     async def start(self):
         self.running = True
         await self.client.sync_time()
-        # 并发设置杠杆
-        async def _safe_set_leverage(sym):
-            try:
-                await self.client.set_leverage(sym, self.leverage)
-            except Exception as e:
-                print(f"[Trader] 设置{sym}杠杆失败(可能已设): {e}")
-
-        await asyncio.gather(*[_safe_set_leverage(sym) for sym in self.symbols], return_exceptions=True)
+        # 关注列表不授予任何写权限。只在已经核对归属的开仓路径设置杠杆。
 
         # 启动时检测持仓, 纳入监控列表
         open_pos = await self._refresh_positions()
         # 长线赛道是内存态, 必须从落盘恢复
-        if self._position_snapshot_valid:
+        if live(self):
+            self._restore_live_intents()
+        elif self._position_snapshot_valid:
             self._restore_long_track(open_pos)
             await self._restore_position_state(open_pos)
-        elif self.risk.circuit_breaker_reason == "Exchange position snapshot unavailable":
+        elif not self._position_snapshot_valid and self.risk.circuit_breaker_reason == "Exchange position snapshot unavailable":
             self.risk.circuit_breaker_reason = "Startup position snapshot unavailable; restart required"
         self._seed_daily_risk_from_journal()
         try:
@@ -1194,6 +1604,8 @@ class Trader:
         self._grid_task = asyncio.create_task(self._grid_loop())
         # 仓位对账守护: 定期比对交易所真实持仓与系统记录, 识别幽灵仓位与漏单
         self._reconciliation_task = asyncio.create_task(self._reconciliation_loop())
+        # 低频全自动异动巡检与邮箱简报推送: 默认每日 09:00/15:00/21:00
+        self._anomaly_digest_task = asyncio.create_task(self._anomaly_digest_loop())
         print(f"[Trader] 启动 | 监控: {self.watch_symbols()} | 周期: {self.interval} | 高TF: {self.htf_interval} | 实时:REST轮询 | 硬风控对账已启动")
 
     async def _load_history(self, symbol: str):
@@ -1265,8 +1677,13 @@ class Trader:
     async def _realtime_poll(self):
         """高频REST轮询驱动实时K线(币安WS对当前出口IP只握手不下发数据)"""
         while self.running:
+            if getattr(self.client, "is_rate_limited", None) and self.client.is_rate_limited():
+                await asyncio.sleep(15.0)
+                continue
             syms = self.watch_symbols()
             for sym in syms:
+                if getattr(self.client, "is_rate_limited", None) and self.client.is_rate_limited():
+                    break
                 # 运行时新出现的币种(如新持仓)先加载历史K线
                 if sym not in self.klines_cache:
                     self.klines_cache[sym] = {"closes": [], "highs": [], "lows": [], "volumes": []}
@@ -1294,10 +1711,21 @@ class Trader:
             # 并发拉取所有监控币种, 一圈耗时=单次网络延迟而非币数×延迟
             results = await asyncio.gather(
                 *(_poll_one(sym) for sym in syms), return_exceptions=True)
+            hit_rate_limit = False
             for sym, res in zip(syms, results):
                 if isinstance(res, Exception):
-                    print(f"[轮询] {sym} 异常: {res}")
-            await asyncio.sleep(1.5)
+                    msg = str(res)
+                    if "418" in msg or "429" in msg or "RateLimited" in msg:
+                        hit_rate_limit = True
+                    else:
+                        print(f"[轮询] {sym} 异常: {res}")
+            if hit_rate_limit:
+                print(f"[轮询] 检测到币安限流，暂停轮询 15 秒等待冷却...")
+                await asyncio.sleep(15.0)
+            elif getattr(self.client, "_used_weight_1m", 0) >= 1600:
+                await asyncio.sleep(10.0)
+            else:
+                await asyncio.sleep(5.0)
 
     async def _auto_scan_loop(self):
         """自动交易扫描: 定期从推荐列表发现新机会, 根据评分分配保守/激进仓位"""
@@ -1466,8 +1894,12 @@ class Trader:
                 if not self.auto_trade:
                     await asyncio.sleep(1)
                     continue
+                if getattr(self.client, "is_rate_limited", None) and self.client.is_rate_limited():
+                    await asyncio.sleep(10)
+                    continue
                 positions = await self.client.get_positions()
-                held = [p for p in positions if float(p["positionAmt"]) != 0]
+                held = [p for p in positions if float(p["positionAmt"]) != 0
+                        and (not live(self) or boundary(self).matches(p))]
                 if not held:
                     await asyncio.sleep(1)
                     continue
@@ -1481,6 +1913,8 @@ class Trader:
                     price_map = {}
                 for p in held:
                     sym = p["symbol"]
+                    if live(self) and not boundary(self).matches(p):
+                        continue
                     amt = float(p["positionAmt"])
                     side = "LONG" if amt > 0 else "SHORT"
                     entry_price = float(p["entryPrice"])
@@ -1608,7 +2042,7 @@ class Trader:
 
             except Exception as e:
                 print(f"[退出监控] 异常: {e}")
-            await asyncio.sleep(1)
+            await asyncio.sleep(2)
 
     async def stop(self):
         self.running = False
@@ -1626,6 +2060,10 @@ class Trader:
             self._grid_task.cancel()
         if getattr(self, "_reconciliation_task", None):
             self._reconciliation_task.cancel()
+        if getattr(self, "_anomaly_digest_task", None):
+            self._anomaly_digest_task.cancel()
+        if getattr(self, "news_fetcher", None):
+            await self.news_fetcher.close()
         await self.client.close()
         print("[Trader] 已停止")
 
@@ -1688,12 +2126,14 @@ class Trader:
 
         # AI分析(每根K线收盘后更新)
         try:
+            habit_profile = self.get_habit_profile()
             self.analysis_cache[symbol] = self.analyst.analyze(
                 closes, highs, lows, volumes,
                 funding_rate=funding_rate,
                 htf_closes=htf_closes if len(htf_closes) >= 55 else None,
                 position=self.positions_cache.get(symbol),
-                position_management=self._position_management_cfg()
+                position_management=self._position_management_cfg(),
+                habit_profile=habit_profile,
             )
         except Exception as e:
             print(f"[AI分析] {symbol} 异常: {e}")
@@ -1730,6 +2170,8 @@ class Trader:
             return  # 网格仓位由网格循环自管理, 信号平仓逻辑不干预
         if symbol not in self.tp_state:
             return  # 手动开的单脚本不管理(用户要求 2026-08-13)
+        if live(self) and symbol not in boundary(self).owned:
+            return
         try:
             positions = await self.client.get_positions()
             for p in positions:
@@ -1754,6 +2196,8 @@ class Trader:
                         self.tp_state.pop(symbol, None)  # 仓位已平, 清理状态
                     continue
                 side = "LONG" if amt > 0 else "SHORT"
+                if live(self) and not boundary(self).matches(p):
+                    continue
                 entry_price = float(p["entryPrice"])
                 current_price = float(closes[-1])
                 atr = float(self.latest_result.get(symbol, {}).get("indicators", {}).get("atr") or 0)
@@ -1890,11 +2334,12 @@ class Trader:
         managed = 0
         for p in open_positions:
             sym = p.get("symbol", "")
-            if sym in self.tp_state or sym in self.grid_state:
+            if boundary(self).matches(p) if live(self) else (sym in self.tp_state or sym in self.grid_state):
                 managed += 1
         return managed
 
     @_exclusive_execution(entry=True, boolean=True)
+    @serialized
     async def _maybe_pyramid(self, symbol: str, side: str, qty: float,
                              entry_price: float, current_price: float, atr: float,
                              pos: dict) -> bool:
@@ -1948,10 +2393,42 @@ class Trader:
             )
             if not allowed or effective_leverage != lev:
                 return False
-            if side == "LONG":
-                order = await self.client.market_open_long(symbol, add_qty)
-            else:
-                order = await self.client.market_open_short(symbol, add_qty)
+            h_cfg = self._hybrid_control_cfg()
+            if h_cfg.get("enabled"):
+                atr_pct_now = (atr / current_price * 100.0) if current_price > 0 and atr > 0 else 0.0
+                vol_tier = classify_volatility_tier(atr_pct_now, h_cfg)
+                dist_report = self.evaluate_symbol_distribution(symbol, side=side)
+                route = self._get_decision_router().route(
+                    action=ACTION_SCALE_IN,
+                    side=side,
+                    volatility_tier=vol_tier,
+                    distribution_report=dist_report,
+                    ai_review={"approved": True, "size_multiplier": 1.0, "reason": "顺势加仓技术面条件已满足"},
+                )
+                if route.get("blocked"):
+                    self._record_execution_event(
+                        "OPEN", "skipped", symbol, side, "HybridRouter", route.get("reason", "加仓被拦截")
+                    )
+                    return False
+                if route.get("requires_approval"):
+                    est_margin = round((add_qty * current_price) / max(lev, 1), 2)
+                    self._get_approval_queue().enqueue(
+                        symbol=symbol,
+                        action="scale_in",
+                        side=side,
+                        signal_price=current_price,
+                        suggested_margin_u=est_margin,
+                        suggested_leverage=min(int(lev), int(vol_tier["max_leverage"])),
+                        volatility_tier=vol_tier,
+                        rule_reasons=[f"顺势浮盈 {adv / atr:.1f} ATR 触发加仓", route.get("reason", "")],
+                        distribution_report=dist_report,
+                        plan_snapshot={"add_qty": add_qty, "atr": atr, "entry_price": entry_price, "source": "pyramid"},
+                    )
+                    self._record_execution_event(
+                        "OPEN", "pending_approval", symbol, side, "顺势加仓待确认", route.get("reason", "")
+                    )
+                    return False
+            order = await self._managed_add(symbol, side, add_qty)
             execution = self._order_execution(order)
             if execution["executed_qty"] <= 0:
                 return False
@@ -1977,6 +2454,24 @@ class Trader:
             print(f"[加仓] {symbol} 失败: {e}")
             return False
 
+    @serialized
+    async def _managed_add(self, symbol, side, add_qty):
+        gate = boundary(self)
+        if live(self):
+            if not await gate.verify(self, symbol, side):
+                raise ValueError("仓位归属未确认，禁止 AI 加仓")
+            before = gate.owned[symbol][1]
+        fn = self.client.market_open_long if side == "LONG" else self.client.market_open_short
+        order = await fn(symbol, add_qty)
+        if live(self):
+            filled = self._order_execution(order)["executed_qty"]
+            if filled > 0 and order.get("orderId"):
+                await gate.remember(self.client, symbol, side, before + Decimal(str(filled)))
+            elif filled > 0:
+                gate.owned.pop(symbol, None)
+        return order
+
+    @serialized
     @_exclusive_execution(entry=True, boolean=True)
     async def _exec_pullback_add(self, symbol: str, side: str, entry_price: float,
                                  current_price: float, atr: float, pos: dict,
@@ -2017,10 +2512,42 @@ class Trader:
             )
             if not allowed or effective_leverage != lev:
                 return False
-            if side == "LONG":
-                order = await self.client.market_open_long(symbol, add_qty)
-            else:
-                order = await self.client.market_open_short(symbol, add_qty)
+            h_cfg = self._hybrid_control_cfg()
+            if h_cfg.get("enabled"):
+                atr_pct_now = (atr / current_price * 100.0) if current_price > 0 and atr > 0 else 0.0
+                vol_tier = classify_volatility_tier(atr_pct_now, h_cfg)
+                dist_report = self.evaluate_symbol_distribution(symbol, side=side)
+                route = self._get_decision_router().route(
+                    action=ACTION_SCALE_IN,
+                    side=side,
+                    volatility_tier=vol_tier,
+                    distribution_report=dist_report,
+                    ai_review={"approved": True, "size_multiplier": 1.0, "reason": "回调加仓条件已满足"},
+                )
+                if route.get("blocked"):
+                    self._record_execution_event(
+                        "OPEN", "skipped", symbol, side, "HybridRouter", route.get("reason", "回调加仓被拦截")
+                    )
+                    return False
+                if route.get("requires_approval"):
+                    est_margin = round((add_qty * current_price) / max(lev, 1), 2)
+                    self._get_approval_queue().enqueue(
+                        symbol=symbol,
+                        action="scale_in",
+                        side=side,
+                        signal_price=current_price,
+                        suggested_margin_u=est_margin,
+                        suggested_leverage=min(int(lev), int(vol_tier["max_leverage"])),
+                        volatility_tier=vol_tier,
+                        rule_reasons=[f"回调加仓触发（已加{st.get('add_count', 0)}次）", route.get("reason", "")],
+                        distribution_report=dist_report,
+                        plan_snapshot={"add_qty": add_qty, "atr": atr, "entry_price": entry_price, "source": "pullback_add"},
+                    )
+                    self._record_execution_event(
+                        "OPEN", "pending_approval", symbol, side, "回调加仓待确认", route.get("reason", "")
+                    )
+                    return False
+            order = await self._managed_add(symbol, side, add_qty)
             execution = self._order_execution(order)
             if execution["executed_qty"] <= 0:
                 return False
@@ -2492,14 +3019,25 @@ class Trader:
         return (entry_price + exit_price) * qty * 0.0005
 
     @_exclusive_execution(entry=False)
+    @serialized
     async def _close_pos(self, symbol: str, side: str, qty: float, reason: str,
                          entry_price: float | None = None,
-                         exit_price: float | None = None) -> dict:
+                         exit_price: float | None = None, *, manual=False, emergency=False) -> dict:
         """Close a position and record only the quantity actually reported as filled."""
         requested_qty = qty
         normalized_qty = 0.0
         try:
             normalized_qty = await self.client.normalize_quantity(symbol, qty)
+            gate = boundary(self)
+            if live(self):
+                if normalized_qty <= 0 or not math.isfinite(normalized_qty):
+                    return {"ok": False, "error": "数量不符合交易规则，未执行全平"}
+                if not manual:
+                    if not await gate.verify(self, symbol, side, emergency=emergency):
+                        return {"ok": False, "error": "手动仓、外部变更或归属未知，禁止 AI 减仓/平仓"}
+                    before = gate.owned[symbol][1]
+                    if Decimal(str(normalized_qty)) > before:
+                        return {"ok": False, "error": "平仓数量超出 AI 持仓"}
             if normalized_qty <= 0:
                 # 请求量低于交易所最小下单量(残留微仓): 不能再分批减, 直接全平。
                 # 之前这里抛错导致调用方回滚tp_state, 退出监控每秒重试同一减仓
@@ -2604,22 +3142,22 @@ class Trader:
             if execution["avg_price"] > 0:
                 exit_price = execution["avg_price"]
 
-            # 仓位已全平: 只撤本方向(被平方向)的残余单防误触发。
-            # 不能 cancel_all_orders: 网格在双向模式挂的入场/止盈单不能被误撤,
-            # 否则网格状态与交易所失同步, 止盈单无持仓可减会触发 -2022 无限重试。
-            try:
-                remaining = [p for p in await self.client.get_positions()
-                             if p["symbol"] == symbol and float(p["positionAmt"]) != 0]
-                if not remaining:
-                    open_orders = await self.client.get_open_orders(symbol)
-                    for o in open_orders or []:
-                        if str(o.get("positionSide", "")).upper() == side.upper():
-                            try:
-                                await self.client.cancel_order(symbol, order_id=o.get("orderId"))
-                            except Exception:
-                                pass
-            except Exception:
-                pass
+            if live(self):
+                if manual:
+                    closed_ai = gate.owned.get(symbol, (None,))[0] == side
+                    gate.owned.pop(symbol, None)
+                else:
+                    remaining = before - Decimal(str(actual_qty))
+                    await gate.remember(self.client, symbol, side, remaining)
+                if manual and actual_qty < requested_qty:
+                    execution["completed"] = False
+                    execution["partial"] = True
+                if (manual and execution["completed"]) or (not manual and remaining == 0):
+                    self.tp_state.pop(symbol, None)
+                    try:
+                        await gate.cancel_known(self.client, symbol, manual_side=side if manual and not closed_ai else None)
+                    except Exception as exc:
+                        self._record_execution_event("CLOSE", "warning", symbol, side, "请核对残余保护单", str(exc))
 
             pnl = 0.0
             pnl_pct = 0.0
@@ -2672,8 +3210,8 @@ class Trader:
         """一键紧急停止 (Emergency Kill Switch):
         1. 瞬间关闭自动交易 (auto_trade = False)
         2. 激活执行层硬风控急停锁 (emergency_stopped = True)
-        3. 并发撤销交易所所有持仓币种的限价挂单和Algo条件保护单
-        4. 若 flatten_positions=True: 并发市价全平当前所有真实持仓
+        3. 保留手动仓与来源不明的委托；不全账户撤单
+        4. 若 flatten_positions=True: 仅退出可验证的 AI 仓
         5. 记录不可篡改的紧急急停审计事件
         """
         self.auto_trade = False
@@ -2692,38 +3230,50 @@ class Trader:
                 except Exception:
                     pass
 
-        cancelled = {}
-        try:
-            orders = await self.client.get_open_orders()
-            for order in orders:
-                if not BinanceFuturesClient.is_opening_order(order):
-                    continue
-                symbol, order_id = order["symbol"], order["orderId"]
-                try:
-                    await self.client.cancel_order(symbol, order_id=order_id)
-                    cancelled[str(order_id)] = "CANCELLED"
-                except Exception:
-                    cancelled[str(order_id)] = "UNCONFIRMED"
-        except Exception:
-            cancelled["_query_error"] = "Open order snapshot unavailable"
-
-        flatten_results = {}
-        if flatten_positions:
+        if live(self):
+            cancelled = {"cancelled_count": 0}
+            flatten_results = {}
+            if flatten_positions:
+                gate = boundary(self)
+                for sym, (side, qty, entry, _) in list(gate.owned.items()):
+                    previous = len(gate.protection.get(sym, set()))
+                    res = await self._close_pos(sym, side, float(qty), reason, entry_price=float(entry), emergency=True)
+                    closed = res.get("ok") and Decimal(str(res.get("executed_qty", 0))) == qty
+                    flatten_results[sym] = "CLOSED" if closed else res.get("error", "未完全平仓，请核对")
+                    cancelled["cancelled_count"] += max(0, previous - len(gate.protection.get(sym, set())))
+        else:
+            cancelled = {}
             try:
-                positions = await self.client.get_positions()
-                for p in positions:
-                    amt = float(p["positionAmt"])
-                    if not math.isfinite(amt) or not amt:
+                orders = await self.client.get_open_orders()
+                for order in orders:
+                    if not BinanceFuturesClient.is_opening_order(order):
                         continue
-                    sym, side = p["symbol"], "LONG" if amt > 0 else "SHORT"
-                    outcome = await self._close_pos(
-                        sym, side, abs(amt), reason,
-                        entry_price=float(p.get("entryPrice", 0)),
-                        exit_price=float(p.get("markPrice", 0)),
-                    )
-                    flatten_results[f"{sym}:{side}"] = outcome
+                    symbol, order_id = order["symbol"], order["orderId"]
+                    try:
+                        await self.client.cancel_order(symbol, order_id=order_id)
+                        cancelled[str(order_id)] = "CANCELLED"
+                    except Exception:
+                        cancelled[str(order_id)] = "UNCONFIRMED"
             except Exception:
-                flatten_results["_query_error"] = "Position snapshot unavailable"
+                cancelled["_query_error"] = "Open order snapshot unavailable"
+
+            flatten_results = {}
+            if flatten_positions:
+                try:
+                    positions = await self.client.get_positions()
+                    for p in positions:
+                        amt = float(p["positionAmt"])
+                        if not math.isfinite(amt) or not amt:
+                            continue
+                        sym, side = p["symbol"], "LONG" if amt > 0 else "SHORT"
+                        outcome = await self._close_pos(
+                            sym, side, abs(amt), reason,
+                            entry_price=float(p.get("entryPrice", 0)),
+                            exit_price=float(p.get("markPrice", 0)),
+                        )
+                        flatten_results[f"{sym}:{side}"] = outcome
+                except Exception:
+                    flatten_results["_query_error"] = "Position snapshot unavailable"
 
         self._record_execution_event(
             "EMERGENCY_KILL_SWITCH", "triggered", "ALL", "ALL",
@@ -2753,6 +3303,8 @@ class Trader:
         }
 
     def _reconcile_exchange_positions(self, positions):
+        if live(self):
+            positions = [p for p in positions if p["symbol"] in self.tp_state]
         managed = dict(self.tp_state)
         for row in positions:
             symbol, side = row.get("symbol"), row.get("positionSide")
@@ -2772,6 +3324,7 @@ class Trader:
         await asyncio.sleep(8)
         while self.running:
             try:
+                await self._sync_pending_limit_protections()
                 positions = await self.client.get_positions()
                 report = self._reconcile_exchange_positions(positions)
                 if report.get("discrepancies"):
@@ -2805,11 +3358,20 @@ class Trader:
         if mode not in valid_modes:
             return {"ok": False, "error": f"不支持的交易模式: {mode}, 必须是 {valid_modes}"}
         old_mode = self.trading_mode
+        if mode != old_mode:
+            if boundary(self).active:
+                return {"ok": False, "error": "订单处理中，请核对回执后再切换模式"}
         live_enabled = mode in ("MICRO_LIVE", "LIVE")
-        from config import load_config, save_normalized_config
+        from config import load_config, save_config
         cfg = load_config()
         cfg.update(trading_mode=mode, live_trading_enabled=live_enabled, paper_trading=not live_enabled)
-        save_normalized_config(cfg)
+        save_config(cfg)
+        if mode != old_mode:
+            self.auto_trade = False
+            self.position_boundary = PositionBoundary()
+            getattr(self, "tp_state", {}).clear()
+            getattr(self, "grid_state", {}).clear()
+            self.client.hedge_mode = None
         self.trading_mode = mode
         if mode == "READONLY":
             self.auto_trade = False
@@ -2829,6 +3391,9 @@ class Trader:
         self.client.paper_trading = self.paper_trading
         self.client.cfg = cfg
         self.cfg = cfg
+        if getattr(self, "client", None) is not None:
+            self.client.live_trading_enabled = self.live_trading_enabled
+            self.client.paper_trading = self.paper_trading
 
         print(f"🔄 [交易模式切换] {old_mode} → {mode} (实盘开仓: {self.live_trading_enabled}, 纸面模拟: {self.paper_trading})")
         return {"ok": True, "old_mode": old_mode, "new_mode": mode, "live_trading_enabled": self.live_trading_enabled}
@@ -2858,22 +3423,62 @@ class Trader:
             self.decision_snapshots_log = self.decision_snapshots_log[-200:]
         return snapshot
 
+    @serialized
     async def _place_protective_orders(self, symbol: str, side_en: str,
-                                       sl_price: float, tp_price: float):
+                                       sl_price: float | None, tp_price: float | None, *, manual_qty=None):
         """交易所侧硬性止盈止损: 服务宕机/断网时仓位仍受保护。
-        TP挂在tp2(第二目标), tp1分批止盈仍由软件逻辑执行。"""
-        if not sl_price or not tp_price or sl_price <= 0 or tp_price <= 0:
-            return
+        支持单腿（仅止损或仅止盈）或双腿挂单。"""
+        sl_val = float(sl_price) if sl_price and float(sl_price) > 0 else None
+        tp_val = float(tp_price) if tp_price and float(tp_price) > 0 else None
+        if sl_val is None and tp_val is None:
+            return False
         try:
-            await self.client.cancel_all_orders(symbol)
+            if live(self):
+                return await self._live_protection(symbol, side_en, sl_val, tp_val, manual_qty)
             close_side = "SELL" if side_en == "LONG" else "BUY"
-            await self.client.place_protective_stop(
-                symbol, side_en, "STOP_MARKET", sl_price, close_side)
-            await self.client.place_protective_stop(
-                symbol, side_en, "TAKE_PROFIT_MARKET", tp_price, close_side)
-            print(f"[保护单] {symbol} {side_en} 交易所侧 SL={sl_price} TP={tp_price} 已挂出(标记价格触发)")
+            if sl_val is not None:
+                await self.client.place_protective_stop(
+                    symbol, side_en, "STOP_MARKET", sl_val, close_side)
+            if tp_val is not None:
+                await self.client.place_protective_stop(
+                    symbol, side_en, "TAKE_PROFIT_MARKET", tp_val, close_side)
+            print(f"[保护单] {symbol} {side_en} 交易所侧 SL={sl_val} TP={tp_val} 已挂出(标记价格触发)")
+            return True
         except Exception as e:
-            print(f"[保护单] {symbol} 挂出失败: {e} (回退为纯软件监控)")
+            self._record_execution_event("PROTECTION", "failed", symbol, side_en, "请在交易所核对止盈止损", str(e))
+            return False
+
+    async def _live_protection(self, symbol, side, sl_price, tp_price=None, manual_qty=None, *, close_position: bool = True):
+        gate = boundary(self)
+        if manual_qty is None:
+            if not await gate.verify(self, symbol, side):
+                return False
+            quantity = None if close_position else gate.owned[symbol][1]
+        else:
+            if symbol in gate.allowed:
+                return False
+            quantity = None if close_position else manual_qty
+        # 先挂新保护，再按本进程留存的 ID 替换；某腿失败不撤旧保护。
+        # 默认使用 closePosition=true，确保币安手机 App 持仓卡片直接显示止盈/止损。
+        ids = (gate.protection.setdefault(symbol, set()) if manual_qty is None
+               else gate.manual_protection.setdefault((symbol, side), set()))
+        old = tuple(ids) if manual_qty is None else ()
+        for kind, price in (("STOP_MARKET", sl_price), ("TAKE_PROFIT_MARKET", tp_price)):
+            if price is None:
+                continue
+            if manual_qty is None and kind != "STOP_MARKET" and not await gate.verify(self, symbol, side):
+                return False
+            result = await self.client.place_protective_stop(
+                symbol, side, kind, price, "SELL" if side == "LONG" else "BUY",
+                quantity=quantity, close_position=close_position,
+            )
+            if not result.get("algoId") or result.get("algoStatus") not in ("NEW", "WORKING"):
+                return False
+            ids.add(str(result["algoId"]))
+        for oid in old:
+            await self.client.cancel_algo_order(symbol, oid)
+            ids.discard(oid)
+        return True
 
     # ==================== 长线赛道 ====================
     async def _place_long_track_protection(self, symbol: str, side_en: str,
@@ -2890,6 +3495,8 @@ class Trader:
         if not sl_price or sl_price <= 0:
             return False
         try:
+            if live(self):
+                return await self._live_protection(symbol, side_en, sl_price)
             await self.client.cancel_all_orders(symbol)
             close_side = "SELL" if side_en == "LONG" else "BUY"
             await self.client.place_protective_stop(
@@ -2901,6 +3508,7 @@ class Trader:
             print(f"[长线保护单] {symbol} 失败: {e}")
             return False
 
+    @serialized
     async def _apply_pending_upgrade(self, symbol: str, side: str,
                                      entry_price: float) -> bool:
         """执行长线升级的交易所侧改单。顺序不可颠倒: 先改交易所, 成功才改内存。
@@ -2940,6 +3548,32 @@ class Trader:
             entry_price=entry_price, stop_price=round(sl_price, 8),
         )
         return True
+
+    def _checkpoint_live_intents(self):
+        from src.core.atomic_json import atomic_write_json
+
+        try:
+            atomic_write_json(self._position_state_file().with_name("live_order_intents.json"),
+                              getattr(self.client, "_unresolved_order_intents", {}))
+            return True
+        except (OSError, ValueError, TypeError):
+            self.risk.trip_circuit_breaker("Live order intent checkpoint failed")
+            return False
+
+    def _restore_live_intents(self):
+        """Restore write uncertainty only, never live ownership or protection state."""
+        target = self._position_state_file().with_name("live_order_intents.json")
+        try:
+            intents = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+            if not isinstance(intents, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in intents.items()):
+                raise ValueError("Invalid live order intent snapshot")
+            self.client._unresolved_order_intents = intents
+            self.client._checkpoint_order_intents = self._checkpoint_live_intents
+            self._live_intents_ready = True
+            if intents:
+                self.risk.trip_circuit_breaker("Persisted live order intents require reconciliation")
+        except (OSError, ValueError, TypeError):
+            self.risk.trip_circuit_breaker("Live order intent snapshot unreadable")
 
     @staticmethod
     def _position_state_file() -> Path:
@@ -3262,12 +3896,11 @@ class Trader:
     async def _grid_loop(self):
         """网格主循环: 2秒级监控成交并补单(挂单本身在交易所撮合, 毫秒级精准)"""
         await asyncio.sleep(12)
-        await self._grid_cleanup_orphans()
         tick = 0
         while self.running:
             try:
                 gcfg = self._grid_cfg()
-                if self.auto_trade and gcfg.get("enabled", True):
+                if not live(self) and self.auto_trade and gcfg.get("enabled", True):
                     await self._grid_manage()
                     if getattr(self, "_position_state_ready", False):
                         self._persist_position_state()
@@ -3277,21 +3910,6 @@ class Trader:
             except Exception as e:
                 print(f"[网格] 循环异常: {e}")
             await asyncio.sleep(2)
-
-    async def _grid_cleanup_orphans(self):
-        """重启后清理上一代遗留的网格挂单(状态不持久化, 宁可清掉重开)"""
-        try:
-            orders = await self.client.get_open_orders()
-            for o in orders or []:
-                cid = o.get("clientOrderId", "")
-                if str(cid).startswith("gridbot-"):
-                    try:
-                        await self.client.cancel_order(o["symbol"], order_id=o.get("orderId"))
-                        print(f"[网格] 清理遗留挂单 {o['symbol']} {o.get('side')} {o.get('price')}")
-                    except Exception as e:
-                        print(f"[网格] 清理挂单失败 {o['symbol']}: {e}")
-        except Exception as e:
-            print(f"[网格] 查询挂单失败: {e}")
 
     async def _grid_scan_and_start(self):
         """寻找高波动+震荡(无趋势)的币开网格: 波动大才有差价, 震荡才敢两头挂"""
@@ -3351,9 +3969,10 @@ class Trader:
             except Exception as e:
                 print(f"[网格] {sym} 评估失败: {e}")
 
+    @serialized
     @_exclusive_execution(entry=True)
     async def _start_grid(self, symbol: str, center: float, atr: float, gcfg: dict):
-        if symbol in self.grid_state:
+        if live(self):
             return
         rungs = int(gcfg.get("rungs_per_side", 2))
         spacing = max(atr * float(gcfg.get("spacing_atr", 1.2)), center * 0.0015)
@@ -3440,6 +4059,15 @@ class Trader:
         print(f"[网格] {symbol} 开格 | 中心{center} 间距{spacing:.5f} 每侧{rungs}层 {lev}x")
 
     async def _grid_manage(self):
+        if live(self):
+            return
+        await self._manage_paper_grids("__PAPER_GRID__")
+
+    @serialized
+    async def _manage_paper_grids(self, _lock_key):
+        # 持有模式切换互斥标记，防止模拟网格等待行情时切入实盘。
+        if live(self):
+            return
         """2秒级监控: 入场单成交→对面挂止盈单; 止盈成交→一格差价落袋并重新挂入场单"""
         for symbol, st in list(self.grid_state.items()):
             await self._grid_manage_symbol(symbol, st)
@@ -3543,14 +4171,29 @@ class Trader:
             self.grid_state.pop(symbol, None)
 
     @_exclusive_execution(entry=True)
+    @serialized
     async def _execute_signal(self, symbol: str, signal: int, price: float,
                               mode: str = "conservative", candidate_context: dict = None,
                               force: bool = False):
         """执行交易信号。mode: conservative(保守仓) / aggressive(激进仓)
-        force=True 表示手动一键下单: 跳过黑名单与最小技术分门槛, 其余风控照常。"""
-        # 数据驱动过滤: 黑名单币种 + 回避时段(降低过度交易/手续费)
+        force=True 表示人工主动下单: 直通执行，跳过策略过滤与执行诊断拦截，仅保留只读与急停物理开关。"""
+        manual = force and not (candidate_context or {}).get("from_approval")
+        paper_ticket = manual and not live(self) and bool((candidate_context or {}).get("confirmed_qty"))
+        gate = boundary(self)
+        if live(self):
+            if manual and symbol in gate.allowed:
+                return {"error": "此合约已划给 AI，手动开仓请选择其他合约"}
+            if not manual and (symbol not in gate.allowed or not self.auto_trade):
+                return {"error": "未开启自动交易或合约不在 AI 专属范围"} if force else None
+        if force:
+            if getattr(self, "trading_mode", "") in ("READONLY", "SHADOW"):
+                return {"error": "当前处于只读看盘模式，请先切换为模拟练手或实盘模式"}
+            if getattr(getattr(self, "risk", None), "emergency_stopped", False):
+                return {"error": f"全局紧急急停生效中（{self.risk.emergency_reason}），请先在顶栏解除急停"}
+
+        # 数据驱动过滤: 黑名单币种 + 回避时段(仅自动策略执行时检查; 人工下单直通放行)
         scfg = self.strategy.cfg
-        if not self._trade_symbol_allowed(symbol):
+        if not force and not self._trade_symbol_allowed(symbol):
             print(f"[白名单过滤] {symbol} 不在已选择交易品种中，跳过自动开仓")
             return
         # 交易冷却: 同币平仓冷却 + 连亏熔断(手动 force 跳过冷却, 尊重人工干预)
@@ -3558,18 +4201,18 @@ class Trader:
             return
         candidate_context = dict(candidate_context or {})
         liquidity = candidate_context.get("liquidity")
-        if not liquidity:
+        if not liquidity and not force:
             liquidity = await self._liquidity_snapshot(symbol)
             candidate_context["liquidity"] = liquidity
-        if not liquidity.get("allowed", False):
-            print(f"[流动性过滤] {symbol}: {liquidity.get('reason', '未通过')}")
+        if not force and not (liquidity or {}).get("allowed", False):
+            print(f"[流动性过滤] {symbol}: {(liquidity or {}).get('reason', '未通过')}")
             return
         if not force and symbol in set(scfg.get("blacklist", [])):
             print(f"[过滤] {symbol} 在黑名单, 跳过开仓")
             return
         avoid_hours = set(scfg.get("avoid_hours", []))
         now_hour = datetime.now().hour
-        if avoid_hours and now_hour in avoid_hours:
+        if not force and avoid_hours and now_hour in avoid_hours:
             print(f"[过滤] {symbol} 回避时段({now_hour}点), 跳过开仓")
             return
         # 波动率上界: 大波动币种(ATR%过高)波动未稳定前不入场, 等稳定再考虑
@@ -3610,14 +4253,14 @@ class Trader:
         _rec = candidate_context.get("recommendation") or {}
         _rec_intent = _rec.get("intent")
         _rec_conf = int(_rec.get("intent_confidence") or 0)
-        if signal == 1 and _rec_intent == "出货" and _rec_conf >= 55:
+        if not force and signal == 1 and _rec_intent == "出货" and _rec_conf >= 55:
             print(f"[主力意图] {symbol} 疑似主力出货(置信{_rec_conf}%), 放弃做多入场")
             self._record_execution_event(
                 "OPEN", "skipped", symbol, "LONG",
                 "疑似主力出货", f"意图置信度{_rec_conf}%",
             )
             return
-        if signal == -1 and _rec_intent in ("洗盘", "吸筹") and _rec_conf >= 55:
+        if not force and signal == -1 and _rec_intent in ("洗盘", "吸筹") and _rec_conf >= 55:
             print(f"[主力意图] {symbol} 主力{_rec_intent}中(置信{_rec_conf}%), 放弃做空入场")
             self._record_execution_event(
                 "OPEN", "skipped", symbol, "SHORT",
@@ -3625,15 +4268,16 @@ class Trader:
             )
             return
         try:
-            smart = candidate_context.get("smart_money")
-            if not smart:
-                smart = await self._smart_money_snapshot(symbol)
-                candidate_context["smart_money"] = smart
-            smart_decision = candidate_context.get("smart_money_decision") or self._smart_money_decision(signal, smart)
-            candidate_context["smart_money_decision"] = smart_decision
-            if not smart_decision.get("pass", True):
-                print(f"[聪明钱过滤] {symbol} {'LONG' if signal > 0 else 'SHORT'}: {smart_decision.get('reason')}")
-                return
+            if not force:
+                smart = candidate_context.get("smart_money")
+                if not smart:
+                    smart = await self._smart_money_snapshot(symbol)
+                    candidate_context["smart_money"] = smart
+                smart_decision = candidate_context.get("smart_money_decision") or self._smart_money_decision(signal, smart)
+                candidate_context["smart_money_decision"] = smart_decision
+                if not smart_decision.get("pass", True):
+                    print(f"[聪明钱过滤] {symbol} {'LONG' if signal > 0 else 'SHORT'}: {smart_decision.get('reason')}")
+                    return
 
             # TypeSafe Jev (System One) 决策审查门禁 / 双引擎模式 (兼容 typesafe_evaluator / typesafe_jev / typesafe_hybrid)
             ts_enabled = (self.entry_decision_mode in ("typesafe_jev", "typesafe_evaluator", "typesafe_hybrid", "hybrid")) or bool(self.typesafe_engine.enabled)
@@ -3676,62 +4320,160 @@ class Trader:
                 print(f"[TypeSafe Jev 通过{tag_label}] {symbol} {'LONG' if signal > 0 else 'SHORT'} 置信度={review.get('confidence', 0):.2f}, 复合分={review.get('composite_score', 'N/A')}, 耗时={review.get('latency_ms', 0)}ms")
                 candidate_context["typesafe_review"] = review
 
+            # 混合控制三模式路由 + 波动率分层 + 主力出货雷达
+            h_cfg = self._hybrid_control_cfg()
+            if not force and h_cfg.get("enabled") and not candidate_context.get("from_approval"):
+                side_en = "LONG" if signal > 0 else "SHORT"
+                ind_ctx = candidate_context.get("indicators") or (getattr(self, "latest_indicators", None) or {}).get(symbol) or {}
+                atr_pct_val = float(ind_ctx.get("atr_pct") or 0.0)
+                if atr_pct_val <= 0 and float(ind_ctx.get("atr") or 0.0) > 0 and price > 0:
+                    atr_pct_val = float(ind_ctx["atr"]) / price * 100.0
+                vol_tier = classify_volatility_tier(atr_pct_val, h_cfg)
+                dist_report = self.evaluate_symbol_distribution(
+                    symbol,
+                    side=side_en,
+                    sentiment=candidate_context.get("smart_money"),
+                    funding_rate=self.funding_rates.get(symbol),
+                )
+                ts_rev = candidate_context.get("typesafe_review")
+                ai_rev_payload = None
+                if isinstance(ts_rev, dict):
+                    conf = float(ts_rev.get("confidence", 0.7) or 0.7)
+                    risk_sc = float(ts_rev.get("risk_level_score", 1.5) or 1.5)
+                    # 将 Jev 风险评分与置信度映射为 [0.6, 1.15] 动态仓位乘数
+                    size_mult = max(0.6, min(1.15, 0.85 + (conf - 0.65) * 0.6 - max(0.0, risk_sc - 1.5) * 0.15))
+                    ai_rev_payload = {
+                        "approved": bool(ts_rev.get("approved", True)),
+                        "size_multiplier": round(size_mult, 3),
+                        "reason": str(ts_rev.get("reason") or "Jev 审核通过"),
+                    }
+                else:
+                    ai_rev_payload = {"approved": True, "size_multiplier": 1.0, "reason": "规则信号已通过初筛"}
+
+                route = self._get_decision_router().route(
+                    action=ACTION_OPEN,
+                    side=side_en,
+                    volatility_tier=vol_tier,
+                    distribution_report=dist_report,
+                    ai_review=ai_rev_payload,
+                )
+                if route.get("blocked"):
+                    self._record_execution_event(
+                        "OPEN", "skipped", symbol, side_en, "HybridRouter", route.get("reason", "混合路由拦截开仓")
+                    )
+                    return
+                if route.get("requires_approval"):
+                    est_bal = 1000.0
+                    try:
+                        acc_snap = await self.client.get_account()
+                        est_bal = float(acc_snap.get("totalWalletBalance") or 1000.0)
+                    except Exception:
+                        pass
+                    staged = self.position_sizer.plan_staged_entry(
+                        balance=est_bal,
+                        entry_price=price,
+                        side=side_en,
+                        atr_pct=atr_pct_val or 2.0,
+                        ai_size_multiplier=float(route.get("ai_size_multiplier", 1.0)),
+                        step_index=0,
+                        hybrid_cfg=h_cfg,
+                    )
+                    est_margin = float(staged.get("margin") or round(est_bal * 0.05 * float(vol_tier["initial_pct"]), 2))
+                    self._get_approval_queue().enqueue(
+                        symbol=symbol,
+                        action="open",
+                        side=side_en,
+                        signal_price=price,
+                        suggested_margin_u=max(5.0, est_margin),
+                        suggested_leverage=int(staged.get("leverage") or vol_tier["max_leverage"]),
+                        volatility_tier=vol_tier,
+                        rule_reasons=[
+                            f"策略分 {candidate_context.get('score', 0)}",
+                            f"波动率档位：{vol_tier['label']}（ATR%={atr_pct_val:.2f}%）",
+                            route.get("reason", ""),
+                        ],
+                        ai_review=ai_rev_payload,
+                        distribution_report=dist_report,
+                        plan_snapshot={
+                            "mode": mode,
+                            "score": candidate_context.get("score", 0),
+                            "indicators": ind_ctx,
+                            "recommendation": candidate_context.get("recommendation") or {},
+                        },
+                    )
+                    self._record_execution_event(
+                        "OPEN", "pending_approval", symbol, side_en, "HybridRouter", route.get("reason", "等待人工确认")
+                    )
+                    return
+                candidate_context["hybrid_vol_max_lev"] = int(vol_tier["max_leverage"])
+                candidate_context["hybrid_size_multiplier"] = float(route.get("ai_size_multiplier", 1.0))
+                candidate_context["hybrid_initial_pct"] = float(vol_tier["initial_pct"])
+
             # 策略直连 / Jev审核通过: 信号通过聪明钱与AI校验后进入下单流程
             if self.auto_trade:
                 mode_desc = "Jev自主猎手出击" if candidate_context.get("is_autonomous") else ("TypeSafe Jev通过" if ts_enabled else "策略直连")
                 print(f"[{mode_desc}] {symbol} {'LONG' if signal > 0 else 'SHORT'} 评分{candidate_context.get('score', 0)} → 进入执行流程")
 
-            positions = await self.client.get_positions()
-            open_positions = [p for p in positions if float(p["positionAmt"]) != 0]
+            try:
+                positions = [] if paper_ticket else await self.client.get_positions()
+                open_positions = [p for p in positions if float(p["positionAmt"]) != 0]
+            except Exception:
+                if not force or live(self):
+                    raise
+                open_positions = []
 
-            # Position guard: 优先用内存态tp_state判断(不依赖网络)。
-            # 2026-08-14 CYSUSDT教训: 网络断连时get_positions返回空,
-            # guard失效导致同币同方向二次开仓(19:33开空后19:41又开空,
-            # 最终-0.54U止损)。
-            st_existing = self.tp_state.get(symbol)
-            if st_existing:
-                st_side = str(st_existing.get("side") or "")
-                same_dir = (signal == 1 and st_side == "LONG") or (signal == -1 and st_side == "SHORT")
-                if same_dir:
-                    print(f"[Position guard] {symbol} tp_state已有同方向仓位({st_side}), 拒绝二次开仓")
-                    self._record_execution_event(
-                        "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
-                        "same-direction position in tp_state", "内存态已有同方向仓位",
-                    )
-                    return
-            # 同币浮亏禁开: 交易所侧该币有任何方向仓位且浮亏, 拒绝新信号单
-            for p in open_positions:
-                if p["symbol"] != symbol:
-                    continue
-                amt = float(p["positionAmt"])
-                same_direction = (signal == 1 and amt > 0) or (signal == -1 and amt < 0)
-                if same_direction:
-                    upnl = float(p.get("unRealizedProfit", 0) or 0)
-                    if upnl < 0:
-                        print(f"[Position guard] {symbol} 同方向仓位浮亏{upnl:+.4f}U, 拒绝加仓")
+            # Position guard & 日损/持仓数限制: 仅自动策略执行时拦截; 人工主动下单直接放行
+            if not force:
+                st_existing = self.tp_state.get(symbol)
+                if st_existing:
+                    st_side = str(st_existing.get("side") or "")
+                    same_dir = (signal == 1 and st_side == "LONG") or (signal == -1 and st_side == "SHORT")
+                    if same_dir:
+                        print(f"[Position guard] {symbol} tp_state已有同方向仓位({st_side}), 拒绝二次开仓")
                         self._record_execution_event(
                             "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
-                            "same-direction position underwater",
-                            f"浮亏{upnl:+.4f}U",
+                            "same-direction position in tp_state", "内存态已有同方向仓位",
                         )
                         return
-                    print(f"[Position guard] {symbol} already has a same-direction position; skip entry")
-                else:
-                    print(f"[Position guard] {symbol} has an opposing position; skip automatic hedge entry")
-                return
+                # 同币浮亏禁开: 交易所侧该币有任何方向仓位且浮亏, 拒绝新信号单
+                for p in open_positions:
+                    if p["symbol"] != symbol:
+                        continue
+                    amt = float(p["positionAmt"])
+                    same_direction = (signal == 1 and amt > 0) or (signal == -1 and amt < 0)
+                    if same_direction:
+                        upnl = float(p.get("unRealizedProfit", 0) or 0)
+                        if upnl < 0:
+                            print(f"[Position guard] {symbol} 同方向仓位浮亏{upnl:+.4f}U, 拒绝加仓")
+                            self._record_execution_event(
+                                "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
+                                "same-direction position underwater",
+                                f"浮亏{upnl:+.4f}U",
+                            )
+                            return
+                        print(f"[Position guard] {symbol} already has a same-direction position; skip entry")
+                    else:
+                        print(f"[Position guard] {symbol} has an opposing position; skip automatic hedge entry")
+                    return
 
-            account = await self.client.get_account()
-            balance = float(account["totalWalletBalance"])
-            can_open, reason = self.risk.can_open(
-                self._bot_managed_position_count(open_positions), balance=balance)
-            if not can_open:
-                print(f"[风控] 拒绝开仓: {reason}")
-                self._record_execution_event(
-                    "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
-                    "daily loss gate", reason,
-                    balance=round(balance, 8),
-                )
-                return
+            try:
+                account = {} if paper_ticket else await self.client.get_account()
+                balance = float(self.cfg.get("paper_balance", 1000.0)) if paper_ticket else float(account["totalWalletBalance"])
+            except Exception:
+                if not force or live(self):
+                    raise
+                balance = 1000.0
+            if not force:
+                can_open, reason = self.risk.can_open(
+                    self._bot_managed_position_count(open_positions), balance=balance)
+                if not can_open:
+                    print(f"[风控] 拒绝开仓: {reason}")
+                    self._record_execution_event(
+                        "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
+                        "daily loss gate", reason,
+                        balance=round(balance, 8),
+                    )
+                    return
 
             # 双仓位模式: 保守仓低杠杆小仓位, 激进仓高杠杆标准仓位
             pm = self._position_management_cfg()
@@ -3763,17 +4505,25 @@ class Trader:
             else:
                 requested_leverage = lev
             try:
-                lev, max_leverage = await self.client.clamp_leverage(symbol, requested_leverage)
+                lev, max_leverage = ((requested_leverage, 125) if paper_ticket else
+                                     await self.client.clamp_leverage(symbol, requested_leverage))
             except Exception as exc:
-                self._record_execution_event(
-                    "OPEN", "failed", symbol, "LONG" if signal == 1 else "SHORT",
-                    "leverage capability lookup", str(exc),
-                    requested_leverage=requested_leverage,
-                )
-                return
+                if force and not live(self):
+                    max_leverage = 125
+                    lev = max(1, min(int(requested_leverage or 5), max_leverage))
+                else:
+                    self._record_execution_event(
+                        "OPEN", "failed", symbol, "LONG" if signal == 1 else "SHORT",
+                        "leverage capability lookup", str(exc),
+                        requested_leverage=requested_leverage,
+                    )
+                    return
             strategy_leverage_cap = max_leverage
-            if swing_leverage_cap is not None:
-                strategy_leverage_cap = min(strategy_leverage_cap, swing_leverage_cap)
+            if not force:
+                if swing_leverage_cap is not None:
+                    strategy_leverage_cap = min(strategy_leverage_cap, swing_leverage_cap)
+                if candidate_context.get("hybrid_vol_max_lev"):
+                    strategy_leverage_cap = min(strategy_leverage_cap, int(candidate_context["hybrid_vol_max_lev"]))
             lev = min(lev, strategy_leverage_cap)
             if candidate_context.get("custom_notional"):
                 notional = float(candidate_context["custom_notional"])
@@ -3784,6 +4534,10 @@ class Trader:
                 margin = notional / lev if lev else notional
             else:
                 notional = self._planned_entry_notional(balance, size_pct, lev)
+                if candidate_context.get("hybrid_initial_pct") and candidate_context.get("hybrid_size_multiplier"):
+                    # 按波动率首仓预算比例与 AI 系数适度调节首仓名义价值（至少保留 30% 基础试探仓）
+                    scale = max(0.3, min(1.2, float(candidate_context["hybrid_initial_pct"]) / 0.40 * float(candidate_context["hybrid_size_multiplier"])))
+                    notional = max(5.0, notional * scale)
                 margin = notional / lev if lev else notional
             execution_cfg = self._execution_cfg()
             min_notional_buffer = max(0.0, float(
@@ -3793,9 +4547,31 @@ class Trader:
                 execution_cfg.get("max_notional_overshoot_pct", 15.0)
             ))
             requested_qty = notional / price if price > 0 else 0
-            qty = await self.client.quantity_for_notional(
-                symbol, price, notional * (1 + min_notional_buffer / 100)
-            )
+            if manual and candidate_context.get("confirmed_qty"):
+                qty = float(candidate_context["confirmed_qty"])
+            elif manual and candidate_context.get("custom_margin") and not candidate_context.get("confirmed_qty"):
+                # 人工指定保证金时按预算向下规整步长，避免 ROUND_UP 导致超出所填保证金误拒
+                norm_fn = getattr(self.client, "normalize_quantity", None)
+                rule_fn = getattr(self.client, "_quantity_rule", None)
+                target_qty = float(candidate_context.get("custom_qty") or requested_qty)
+                qty = 0.0
+                if callable(norm_fn) and callable(rule_fn):
+                    try:
+                        _, _, _, min_notional = await rule_fn(symbol)
+                        raw_norm = await norm_fn(symbol, target_qty)
+                        if isinstance(raw_norm, (int, float)) and raw_norm > 0:
+                            qty = float(raw_norm)
+                            if float(min_notional or 0) > 0 and qty * price < float(min_notional):
+                                need_m = float(min_notional) / lev if lev else float(min_notional)
+                                return {"error": f"{symbol} 低于交易所最小下单额 {float(min_notional):g} USDT（当前 {lev}× 至少需保证金 {need_m:.2f} USDT）"}
+                    except Exception:
+                        qty = 0.0
+                if qty <= 0:
+                    qty = await self.client.quantity_for_notional(symbol, price, notional)
+            else:
+                qty = await self.client.quantity_for_notional(
+                    symbol, price, notional if force else notional * (1 + min_notional_buffer / 100)
+                )
             planned_notional = qty * price
             if mode == "profit_bet":
                 bet = candidate_context.get("profit_bet") or {}
@@ -3820,95 +4596,98 @@ class Trader:
                     requested_notional=round(notional, 8),
                     planned_notional=round(planned_notional, 8),
                 )
-                return
-            # 仓位控制硬上限: 拒绝任何会演变成全仓猛干的下单
-            risk_cfg = self.cfg.get("risk", {})
-            max_pos_mult = float(risk_cfg.get("max_position_notional_multiple", 6))
-            max_tot_mult = float(risk_cfg.get("max_total_notional_multiple", 8))
-            if planned_notional > balance * max_pos_mult:
-                self._record_execution_event(
-                    "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
-                    "position notional exceeds account cap",
-                    requested_qty=requested_qty, normalized_qty=qty,
-                    planned_notional=round(planned_notional, 8),
-                    balance_cap=round(balance * max_pos_mult, 6),
-                )
-                print(f"[仓位控制] {symbol} 名义{planned_notional:.1f}U 超过账户上限"
-                      f"{balance * max_pos_mult:.1f}U({max_pos_mult}倍余额), 放弃开仓")
-                return
-            open_notional = sum(
-                abs(float(p["positionAmt"])) * float(p.get("markPrice") or p.get("entryPrice") or 0)
-                for p in open_positions)
-            if open_notional + planned_notional > balance * max_tot_mult:
-                self._record_execution_event(
-                    "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
-                    "total notional exceeds account cap",
-                    requested_qty=requested_qty, normalized_qty=qty,
-                    planned_notional=round(planned_notional, 8),
-                    open_notional=round(open_notional, 6),
-                    total_cap=round(balance * max_tot_mult, 6),
-                )
-                print(f"[仓位控制] {symbol} 持仓总名义将达{open_notional + planned_notional:.1f}U, "
-                      f"超过总上限{balance * max_tot_mult:.1f}U({max_tot_mult}倍余额), 放弃开仓")
-                return
-            # 小资金适配: 交易所最小名义(低价币多为50U)远超计划时, 抬杠杆压缩保证金而非放弃
-            max_entry_margin_pct = float(pm.get("max_entry_margin_pct", 25.0))
-            max_entry_margin = balance * min(
-                0.95, max(0.05, max_entry_margin_pct / 100)
-            )
-            margin_over_budget = (
-                planned_notional / lev > max_entry_margin
-                if lev and max_entry_margin > 0 else True
-            )
-            if (
-                planned_notional > notional * (1 + max_overshoot / 100)
-                or margin_over_budget
-            ):
-                leverage_plan = self._minimum_notional_leverage_plan(
-                    planned_notional, balance, lev, strategy_leverage_cap,
-                    max_entry_margin_pct,
-                )
-                needed_lev = leverage_plan["required_leverage"]
-                if not leverage_plan["allowed"]:
+                return {"error": f"{symbol} 下单数量过小（小于交易所最小下单步长）"} if force else None
+            # 仓位控制与预算限制: 仅自动策略执行时拦截; 人工主动下单直接放行
+            if not force:
+                risk_cfg = self.cfg.get("risk", {})
+                max_pos_mult = float(risk_cfg.get("max_position_notional_multiple", 6))
+                max_tot_mult = float(risk_cfg.get("max_total_notional_multiple", 8))
+                if planned_notional > balance * max_pos_mult:
                     self._record_execution_event(
                         "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
-                        "exchange minimum order exceeds strategy leverage or margin budget",
+                        "position notional exceeds account cap",
+                        requested_qty=requested_qty, normalized_qty=qty,
+                        planned_notional=round(planned_notional, 8),
+                        balance_cap=round(balance * max_pos_mult, 6),
+                    )
+                    print(f"[仓位控制] {symbol} 名义{planned_notional:.1f}U 超过账户上限"
+                          f"{balance * max_pos_mult:.1f}U({max_pos_mult}倍余额), 放弃开仓")
+                    return
+                open_notional = sum(
+                    abs(float(p["positionAmt"])) * float(p.get("markPrice") or p.get("entryPrice") or 0)
+                    for p in open_positions)
+                if open_notional + planned_notional > balance * max_tot_mult:
+                    self._record_execution_event(
+                        "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
+                        "total notional exceeds account cap",
+                        requested_qty=requested_qty, normalized_qty=qty,
+                        planned_notional=round(planned_notional, 8),
+                        open_notional=round(open_notional, 6),
+                        total_cap=round(balance * max_tot_mult, 6),
+                    )
+                    print(f"[仓位控制] {symbol} 持仓总名义将达{open_notional + planned_notional:.1f}U, "
+                          f"超过总上限{balance * max_tot_mult:.1f}U({max_tot_mult}倍余额), 放弃开仓")
+                    return
+                # 小资金适配: 交易所最小名义(低价币多为50U)远超计划时, 抬杠杆压缩保证金而非放弃
+                max_entry_margin_pct = float(pm.get("max_entry_margin_pct", 25.0))
+                max_entry_margin = balance * min(
+                    0.95, max(0.05, max_entry_margin_pct / 100)
+                )
+                margin_over_budget = (
+                    planned_notional / lev > max_entry_margin
+                    if lev and max_entry_margin > 0 else True
+                )
+                if (
+                    planned_notional > notional * (1 + max_overshoot / 100)
+                    or margin_over_budget
+                ):
+                    leverage_plan = self._minimum_notional_leverage_plan(
+                        planned_notional, balance, lev, strategy_leverage_cap,
+                        max_entry_margin_pct,
+                    )
+                    needed_lev = leverage_plan["required_leverage"]
+                    if not leverage_plan["allowed"]:
+                        self._record_execution_event(
+                            "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
+                            "exchange minimum order exceeds strategy leverage or margin budget",
+                            requested_qty=requested_qty, normalized_qty=qty,
+                            requested_notional=round(notional, 8),
+                            planned_notional=round(planned_notional, 8),
+                            needed_leverage=needed_lev,
+                            strategy_leverage_cap=strategy_leverage_cap,
+                            exchange_leverage_cap=max_leverage,
+                            max_entry_margin=round(leverage_plan["max_margin"], 8),
+                        )
+                        print(
+                            f"[??????] {symbol} ?{needed_lev}x???????????"
+                            f"{leverage_plan['max_margin']:.2f}U????????"
+                            f"{strategy_leverage_cap}x?????"
+                        )
+                        return
+                    lev = leverage_plan["leverage"]
+                    print(
+                        f"[?????] {symbol} ???????{planned_notional:.1f}U -> "
+                        f"??{lev}x, ????{leverage_plan['margin']:.2f}U"
+                    )
+                margin = planned_notional / lev if lev else planned_notional
+                max_entry_margin = balance * min(
+                    0.95, max(0.05, float(pm.get("max_entry_margin_pct", 25.0)) / 100)
+                )
+                if margin > max_entry_margin:
+                    self._record_execution_event(
+                        "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
+                        "margin exceeds strategy entry budget",
                         requested_qty=requested_qty, normalized_qty=qty,
                         requested_notional=round(notional, 8),
                         planned_notional=round(planned_notional, 8),
-                        needed_leverage=needed_lev,
-                        strategy_leverage_cap=strategy_leverage_cap,
-                        exchange_leverage_cap=max_leverage,
-                        max_entry_margin=round(leverage_plan["max_margin"], 8),
-                    )
-                    print(
-                        f"[??????] {symbol} ?{needed_lev}x???????????"
-                        f"{leverage_plan['max_margin']:.2f}U????????"
-                        f"{strategy_leverage_cap}x?????"
+                        leverage=lev, available_balance=round(balance, 6),
+                        max_entry_margin=round(max_entry_margin, 6),
                     )
                     return
-                lev = leverage_plan["leverage"]
-                print(
-                    f"[?????] {symbol} ???????{planned_notional:.1f}U -> "
-                    f"??{lev}x, ????{leverage_plan['margin']:.2f}U"
-                )
-            margin = planned_notional / lev if lev else planned_notional
-            max_entry_margin = balance * min(
-                0.95, max(0.05, float(pm.get("max_entry_margin_pct", 25.0)) / 100)
-            )
-            if margin > max_entry_margin:
-                self._record_execution_event(
-                    "OPEN", "skipped", symbol, "LONG" if signal == 1 else "SHORT",
-                    "margin exceeds strategy entry budget",
-                    requested_qty=requested_qty, normalized_qty=qty,
-                    requested_notional=round(notional, 8),
-                    planned_notional=round(planned_notional, 8),
-                    leverage=lev, available_balance=round(balance, 6),
-                    max_entry_margin=round(max_entry_margin, 6),
-                )
-                return
+            else:
+                margin = planned_notional / lev if lev else planned_notional
 
-            # ===== 终极执行层硬风控门禁 (Universal Execution Risk Gate) =====
+            # ===== 终极执行层硬风控门禁 (仅自动策略执行时校验; 人工下单直通免拦截) =====
             rec_sl = float((candidate_context.get("recommendation") or {}).get("sl") or 0)
             side_str = "LONG" if signal > 0 else "SHORT"
             heat_info = compute_portfolio_heat(balance, open_positions, tp_state=self.tp_state)
@@ -3922,7 +4701,7 @@ class Trader:
                 balance=balance,
                 open_positions=open_positions,
                 sl_price=rec_sl if rec_sl > 0 else None,
-                data_last_updated_ts=self.last_market_data_ts,
+                data_last_updated_ts=candidate_context.get("verified_quote_ts") if manual else self.last_market_data_ts,
                 is_force=force,
                 portfolio_heat_pct=heat_info["total_heat_pct"],
                 same_direction_count=same_dir_cnt,
@@ -3931,11 +4710,12 @@ class Trader:
                 print(f"🛑 [执行层硬风控一票否决] {symbol}: {gate_reason}")
                 self._record_execution_event(
                     "OPEN", "blocked_by_hard_risk_gate", symbol, "LONG" if signal == 1 else "SHORT",
-                    "execution_hard_risk_gate", gate_reason, **gate_details
+                    "execution_hard_risk_gate", gate_reason, gate_details=gate_details
                 )
                 self.record_decision_snapshot(symbol, signal, "BLOCKED", gate_reason, gate_details)
-                return
+                return {"ok": False, "error": gate_reason}
             lev = effective_lev
+
 
             # ===== 模式分级控制: 影子模式 (SHADOW) =====
             if getattr(self, "trading_mode", "") == "SHADOW":
@@ -3966,12 +4746,50 @@ class Trader:
             if getattr(self, "trading_mode", "") == "MICRO_LIVE":
                 lev = min(lev, 3)
                 if planned_notional > 20.0:
-                    planned_notional = 20.0
+                    if manual:
+                        return {"error": "小额实盘单笔名义金额上限为 20 USDT，请降低金额后重试"}
                     qty = await self.client.quantity_for_notional(symbol, price, 20.0)
+                    planned_notional = qty * price
+                    if planned_notional > 20 or qty <= 0:
+                        return {"error": "交易规则与小额实盘上限冲突，已暂停"}
                     print(f"🛡️ [小资金实盘] 强制限制单笔名义 ≤20U, 杠杆 ≤3x: {symbol} (当前名义={planned_notional}U)")
 
+            has_open_symbol_pos = any(p["symbol"] == symbol for p in open_positions)
+            req_margin_mode = str(
+                candidate_context.get("custom_margin_mode")
+                or execution_cfg.get("margin_mode", "CROSSED")
+            ).upper()
+            if live(self) and not manual:
+                await gate.require_flat(self, symbol)
+            if live(self) and manual:
+                if candidate_context.get("confirmed_qty") and lev != requested_leverage:
+                    return {"error": "可用杠杆已变化，请重新确认"}
+                margin_tol = float(candidate_context["custom_margin"]) * (1.02 if candidate_context.get("confirmed_qty") else 1.01) + 0.02
+                actual_req_margin = planned_notional / lev if lev else planned_notional
+                if actual_req_margin > margin_tol:
+                    return {
+                        "error": (
+                            f"实际需保证金 {actual_req_margin:.2f} USDT，"
+                            f"超出已确认保证金 {float(candidate_context['custom_margin']):.2f} USDT，请提高金额或降低杠杆后重试"
+                        )
+                    }
+                if candidate_context.get("confirmed_qty") and planned_notional / lev > float(account["availableBalance"]):
+                    return {"error": "可用余额发生变化，请重新确认"}
             try:
-                applied_leverage, _ = await self._prepare_new_position(symbol, lev)
+                if paper_ticket:
+                    applied_leverage = lev
+                else:
+                    prep_kwargs = {}
+                    if candidate_context.get("custom_margin_mode") is not None:
+                        prep_kwargs["margin_mode"] = req_margin_mode
+                    if has_open_symbol_pos:
+                        prep_kwargs["has_open_position"] = True
+                    try:
+                        applied_leverage, _ = await self._prepare_new_position(symbol, lev, **prep_kwargs)
+                    except TypeError:
+                        applied_leverage, _ = await self._prepare_new_position(symbol, lev)
+                if candidate_context.get("confirmed_qty") and applied_leverage != requested_leverage:
+                    return {"error": "杠杆设置与确认单不符，已暂停下单"}
                 lev = applied_leverage or lev
             except Exception as exc:
                 print(f"[Entry preparation] {symbol} skipped: {exc}")
@@ -3981,9 +4799,9 @@ class Trader:
                     requested_qty=requested_qty, normalized_qty=qty,
                     requested_leverage=requested_leverage, max_leverage=max_leverage,
                 )
-                return
+                return {"error": f"开仓准备失败: {exc}"} if force else None
 
-            # 更合适的入场价: 做多挂支撑位, 做空挂压力位(用户要求 2026-08-13)
+            # 更合适的入场价: 自动模式做多挂支撑位, 做空挂压力位; 人工主动下单直接按盘口成交
             _rec = candidate_context.get("recommendation") or {}
             _ind = candidate_context.get("indicators") or {}
             limit_hint = 0.0
@@ -3991,11 +4809,25 @@ class Trader:
             if entry_atr <= 0:
                 entry_atr = float((self.latest_result.get(symbol, {})
                                    .get("indicators", {}) or {}).get("atr") or 0)
-            if signal == 1:
-                limit_hint = float(_rec.get("support") or 0)
-            else:
-                limit_hint = float(_rec.get("resistance") or 0)
-            if signal == 1:
+            if not force:
+                if signal == 1:
+                    limit_hint = float(_rec.get("support") or 0)
+                else:
+                    limit_hint = float(_rec.get("resistance") or 0)
+            if live(self) and not manual:
+                await gate.require_flat(self, symbol)
+            if getattr(self.risk, "emergency_stopped", False):
+                return {"error": "急停生效，已取消开仓"}
+            if candidate_context.get("expires") and time.monotonic() >= candidate_context["expires"]:
+                return {"error": "订单已超时，请重新核对"}
+            if force:
+                if signal == 1:
+                    order = await self.client.market_open_long(symbol, qty)
+                    side_str = "多"
+                else:
+                    order = await self.client.market_open_short(symbol, qty)
+                    side_str = "空"
+            elif signal == 1:
                 order = await self._open_position_maker_first(
                     symbol, "BUY", "LONG", qty, price, execution_cfg,
                     limit_hint=limit_hint, atr=entry_atr)
@@ -4028,8 +4860,12 @@ class Trader:
                 )
                 print(f"[order failed] {symbol}: {error}")
                 self._mark_open_failure(symbol, error)
-                return
+                return {"error": error} if force else None
             fill_price = execution["avg_price"] if execution["avg_price"] > 0 else price
+            if (order.get("_local_execution") or {}).get("is_paper"):
+                fill_price = price
+            if manual:
+                margin = actual_qty * fill_price / lev
             outcome = "success" if execution["completed"] else "partial"
             self._record_execution_event(
                 "OPEN", outcome, symbol, side_en, "strategy entry",
@@ -4058,7 +4894,9 @@ class Trader:
             score = float(candidate_context.get(
                 "score", self.latest_result.get(symbol, {}).get("score", 0)
             ) or 0)
-            self.tp_state[symbol] = {
+            owner_ok = not live(self) or (not manual and bool(execution["order_id"]) and
+                       await gate.remember(self.client, symbol, side_en, actual_qty))
+            progress = {
                 "entry_price": fill_price,
                 "side": side_en, "orig_qty": actual_qty,
                 "tp1": False, "tp2": False, "tp3": False,
@@ -4067,9 +4905,13 @@ class Trader:
                 "first_qty": actual_qty,
                 "score": round(score, 1),
             }
+            if not manual and owner_ok:
+                self.tp_state[symbol] = progress
+            else:
+                self.tp_state.pop(symbol, None)
             smart_snapshot = candidate_context.get("smart_money") or {}
             entry_context = {
-                "decision_mode": "strategy_direct",
+                "decision_mode": "manual" if manual else "strategy_direct",
                 "profit_bet": (
                     candidate_context.get("profit_bet")
                     if mode == "profit_bet" else None
@@ -4093,23 +4935,50 @@ class Trader:
                 "exchange_leverage_cap": max_leverage,
                 "order_id": execution["order_id"],
             }
-            journal.record_open(
-                symbol, side_en, actual_qty, fill_price, lev, round(margin, 2), score,
-                order_id=execution["order_id"], entry_context=entry_context,
-            )
-            # 交易所侧保护单: SL用推荐止损(支撑/压力位修正过), TP用第二目标
+            # 交易所侧保护单: 手动单允许留空不挂或仅挂单腿; 自动策略默认挂双向保护单
             rec = candidate_context.get("recommendation") or {}
-            sl_price = float(rec.get("sl") or 0)
-            tp_price = float(rec.get("tp2") or rec.get("tp1") or 0)
-            valid = sl_price > 0 and tp_price > 0 and (
-                (signal == 1 and sl_price < fill_price < tp_price)
-                or (signal == -1 and tp_price < fill_price < sl_price))
-            if not valid:
-                atr_p = float((candidate_context.get("indicators") or {}).get("atr_pct") or 0) or 0.5
-                atr_p_price = fill_price * atr_p / 100
-                sl_price = fill_price - atr_p_price if signal == 1 else fill_price + atr_p_price
-                tp_price = fill_price + atr_p_price * 2.5 if signal == 1 else fill_price - atr_p_price * 2.5
-            await self._place_protective_orders(symbol, side_en, sl_price, tp_price)
+            optional_manual = bool(manual and candidate_context.get("manual_optional_protection"))
+            if optional_manual:
+                raw_sl = candidate_context.get("custom_sl")
+                raw_tp = candidate_context.get("custom_tp")
+                sl_price = float(raw_sl) if raw_sl is not None and float(raw_sl) > 0 else None
+                tp_price = float(raw_tp) if raw_tp is not None and float(raw_tp) > 0 else None
+                sl_valid = sl_price is not None and (sl_price < fill_price if signal == 1 else sl_price > fill_price)
+                tp_valid = tp_price is not None and (tp_price > fill_price if signal == 1 else tp_price < fill_price)
+                sl_to_place = sl_price if sl_valid else None
+                tp_to_place = tp_price if tp_valid else None
+                protection_requested = bool(sl_price is not None or tp_price is not None)
+                protected = False
+                if live(self) and (sl_to_place is not None or tp_to_place is not None):
+                    protected = await self._place_protective_orders(
+                        symbol, side_en, sl_to_place, tp_to_place, manual_qty=actual_qty)
+            else:
+                sl_price = float(candidate_context.get("custom_sl") or rec.get("sl") or 0)
+                tp_price = float(candidate_context.get("custom_tp") or rec.get("tp2") or rec.get("tp1") or 0)
+                valid = sl_price > 0 and tp_price > 0 and (
+                    (signal == 1 and sl_price < fill_price < tp_price)
+                    or (signal == -1 and tp_price < fill_price < sl_price))
+                if not valid and not (manual and live(self)):
+                    atr_p = float((candidate_context.get("indicators") or {}).get("atr_pct") or 0) or 0.5
+                    atr_p_price = fill_price * atr_p / 100
+                    sl_price = fill_price - atr_p_price if signal == 1 else fill_price + atr_p_price
+                    tp_price = fill_price + atr_p_price * 2.5 if signal == 1 else fill_price - atr_p_price * 2.5
+                protection_requested = bool(valid or not manual)
+                protected = False
+                if manual and live(self):
+                    if valid:
+                        protected = await self._place_protective_orders(
+                            symbol, side_en, sl_price, tp_price, manual_qty=actual_qty)
+                elif owner_ok:
+                    protected = await self._place_protective_orders(symbol, side_en, sl_price, tp_price)
+            # 记账故障不能把真实成交变成可重复提交的失败，也不应阻断保护单。
+            try:
+                journal.record_open(
+                    symbol, side_en, actual_qty, fill_price, lev, round(margin, 2), score,
+                    order_id=execution["order_id"], entry_context=entry_context,
+                )
+            except Exception as exc:
+                self._record_execution_event("OPEN", "warning", symbol, side_en, "已成交，本地记账失败", str(exc))
             mode_cn = (
                 "利润博弈" if mode == "profit_bet"
                 else ("激进" if mode == "aggressive" else "保守")
@@ -4124,9 +4993,14 @@ class Trader:
                 "price": fill_price,
                 "leverage": lev,
                 "margin": round(margin, 8),
+                "margin_mode": req_margin_mode,
                 "mode": mode,
                 "sl": sl_price,
                 "tp": tp_price,
+                "owner": "MANUAL" if manual else ("AI" if owner_ok else "PROTECTED"),
+                "protection_requested": protection_requested,
+                "protection_confirmed": bool(protected and live(self)),
+                "paper": not live(self),
                 "order_id": execution["order_id"],
                 "status": execution["status"],
                 "score": round(score, 4),
@@ -4140,11 +5014,25 @@ class Trader:
                 "strategy entry", str(e),
             )
             self._mark_open_failure(symbol, str(e))
+            if force:
+                return {"error": f"下单执行异常: {e}"}
+
+    def get_habit_profile(self, force: bool = False) -> dict:
+        """基于历史真实手动实盘成交与当前持仓，返回个人交易习惯画像。"""
+        from src.core.habit_profiler import TradingHabitProfiler
+        profiler = getattr(self, "_habit_profiler", None)
+        if profiler is None:
+            profiler = TradingHabitProfiler()
+            self._habit_profiler = profiler
+        open_pos = list((getattr(self, "positions_cache", None) or {}).values())
+        return profiler.analyze(open_positions=open_pos if open_pos else None, force=force)
 
     def _inject_position(self, result: dict, symbol: str) -> dict:
         """用最新持仓上下文刷新分析结果(PnL实时变化, 不依赖技术分析缓存)"""
         pos = self.positions_cache.get(symbol)
         result["position"] = pos
+        habit_profile = self.get_habit_profile()
+        result["habit_profile"] = habit_profile
         if pos and result.get("action"):
             try:
                 htf_values = np.array(
@@ -4157,7 +5045,8 @@ class Trader:
                     float(result.get("price") or pos["mark_price"]),
                     float(result.get("atr") or 0),
                     result.get("supports", []), result.get("resistances", []),
-                    htf_trend, self._position_management_cfg())
+                    htf_trend, self._position_management_cfg(),
+                    habit_profile=habit_profile)
                 # 同步把"操作建议"段落更新为持仓专属建议
                 for sec in result.get("sections", []):
                     if sec.get("title") == "操作建议":
@@ -4208,12 +5097,14 @@ class Trader:
                 sentiment["smart_money"] = smart
             except Exception as e:
                 print(f"[聪明钱] 分析快照失败: {e}")
+            habit_profile = self.get_habit_profile()
             result = self.analyst.analyze(closes, highs, lows, volumes,
                                           funding_rate=fr,
                                           htf_closes=htf_closes if len(htf_closes) >= 55 else None,
                                           news=news, sentiment=sentiment,
                                           position=self.positions_cache.get(symbol),
-                                          position_management=self._position_management_cfg())
+                                          position_management=self._position_management_cfg(),
+                                          habit_profile=habit_profile)
             self.analysis_cache[symbol] = result
             return self._inject_position(result, symbol)
         except Exception as e:
@@ -4790,9 +5681,15 @@ class Trader:
         lines += ["", "---", f"*由量化交易机器人自动生成 · {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*"]
         return "\n".join(lines)
 
+    @serialized
     @_exclusive_execution(entry=True)
     async def manual_order(self, symbol: str, side: str, qty: float):
         """Place a user-requested market order and retain its exchange fill result."""
+        if side not in ("BUY", "SELL"):
+            return {"error": "请选择买入或卖出"}
+        side_en = "LONG" if side == "BUY" else "SHORT"
+        if live(self) and symbol in boundary(self).allowed:
+            return {"error": "AI 专属合约，请选择手动合约"}
         side = str(side).strip().upper()
         if side not in ("BUY", "SELL"):
             return {"error": "Order side must be BUY or SELL"}
@@ -4809,7 +5706,7 @@ class Trader:
         account = await self.client.get_account()
         balance = float(account.get("totalWalletBalance", 0))
         open_positions = await self.client.get_positions()
-        
+
         try:
             sample_started = time.time()
             ticker = await self.client.get_ticker(symbol)
@@ -4862,14 +5759,9 @@ class Trader:
                 return {"error": f"exchange returned {execution['status']} with no executed quantity",
                         **execution}
             fill_price = execution["avg_price"] if execution["avg_price"] > 0 else ref_price
-            self.tp_state[symbol] = {
-                "entry_price": fill_price,
-                "side": side_en, "orig_qty": execution["executed_qty"],
-                "tp1": False, "tp2": False, "tp3": False,
-                "mode": "conservative", "entry_time": time.time(),
-            }
+            self.tp_state.pop(symbol, None)
             # 交易所端硬保护单自动兜底 (按配置止损%计算)
-            if fill_price > 0:
+            if fill_price > 0 and not live(self):
                 sl_pct = self.risk.stop_loss_pct / 100.0
                 tp_pct = self.risk.take_profit_pct / 100.0
                 if side_en == "LONG":
@@ -4878,7 +5770,7 @@ class Trader:
                 else:
                     sl_p = fill_price * (1.0 + sl_pct)
                     tp_p = fill_price * (1.0 - tp_pct)
-                await self._place_protective_orders(symbol, side_en, sl_p, tp_p)
+                await self._place_protective_orders(symbol, side_en, sl_p, tp_p, manual_qty=execution["executed_qty"])
 
             return {**order, "execution": execution}
         except Exception as e:
@@ -4888,33 +5780,447 @@ class Trader:
             )
             return {"error": str(e)}
 
-    async def close_position(self, symbol: str):
-        """Close the complete current position with fill-aware accounting."""
+    @serialized
+    async def close_position(
+        self,
+        symbol: str,
+        side: str = None,
+        ratio: float | None = None,
+        qty: float | None = None,
+    ):
+        """Close full or partial current position with fill-aware accounting."""
+        if not live(self) or self.client.paper_trading or not self.client.live_trading_enabled:
+            return {"ok": False, "error": "当前模式仅展示交易所持仓，未向交易所提交平仓"}
+        symbol = str(symbol or "").strip().upper().replace("/", "")
+        side_norm = str(side or "").strip().upper() or None
+        parsed_ratio = None
+        if ratio is not None:
+            try:
+                r = float(ratio)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "平仓比例格式无效"}
+            if not math.isfinite(r) or r <= 0 or r > 100:
+                return {"ok": False, "error": "平仓比例应在 1%~100% 之间"}
+            parsed_ratio = r / 100.0 if r > 1.0 else r
+        parsed_qty = None
+        if qty is not None:
+            try:
+                q = float(qty)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "平仓数量格式无效"}
+            if not math.isfinite(q) or q <= 0:
+                return {"ok": False, "error": "平仓数量必须大于 0"}
+            parsed_qty = q
         try:
             positions = await self.client.get_positions()
-            for p in positions:
-                if p["symbol"] == symbol:
-                    amt = float(p["positionAmt"])
-                    if amt > 0:
-                        return await self._close_pos(
-                            symbol, "LONG", abs(amt), "manual close",
-                            entry_price=float(p.get("entryPrice", 0) or 0),
-                            exit_price=float(p.get("markPrice", 0) or 0),
-                        )
-                    if amt < 0:
-                        return await self._close_pos(
-                            symbol, "SHORT", abs(amt), "manual close",
-                            entry_price=float(p.get("entryPrice", 0) or 0),
-                            exit_price=float(p.get("markPrice", 0) or 0),
-                        )
-            return {"msg": "no open position"}
+            active = [p for p in positions if p["symbol"] == symbol and float(p["positionAmt"]) != 0]
+            if not side_norm and len(active) > 1:
+                return {"ok": False, "error": "存在双向仓位，请在持仓列表明确选择要平的方向"}
+            for p in active:
+                amt = float(p["positionAmt"])
+                pos_side = "LONG" if amt > 0 else "SHORT"
+                if side_norm and side_norm != pos_side:
+                    continue
+                total_qty = abs(amt)
+                if parsed_qty is not None:
+                    target_qty = min(parsed_qty, total_qty)
+                    is_partial = target_qty < total_qty - 1e-12
+                    reason = f"manual partial close ({target_qty:g})" if is_partial else "manual close"
+                elif parsed_ratio is not None and parsed_ratio < 0.999:
+                    target_qty = total_qty * parsed_ratio
+                    is_partial = True
+                    reason = f"manual partial close ({round(parsed_ratio * 100)}%)"
+                else:
+                    target_qty = total_qty
+                    is_partial = False
+                    reason = "manual close"
+
+                if is_partial:
+                    norm_qty = await self.client.normalize_quantity(symbol, target_qty)
+                    if norm_qty <= 0 or not math.isfinite(norm_qty):
+                        return {
+                            "ok": False,
+                            "error": "按当前比例/数量换算低于交易所最小下单步长，请调高比例或直接全平",
+                        }
+                    if norm_qty >= total_qty - 1e-12:
+                        norm_qty = total_qty
+                        is_partial = False
+                        reason = "manual close"
+                    close_qty = norm_qty
+                else:
+                    close_qty = total_qty
+
+                res = await self._close_pos(
+                    symbol, pos_side, close_qty, reason,
+                    manual=True,
+                    entry_price=float(p.get("entryPrice", 0) or 0),
+                    exit_price=float(p.get("markPrice", 0) or 0),
+                )
+                if isinstance(res, dict):
+                    res["partial"] = is_partial
+                    res["requested_ratio"] = parsed_ratio
+                    res["remaining_est_qty"] = round(max(0.0, total_qty - close_qty), 8)
+                return res
+            return {"ok": False, "msg": "no open position", "error": "当前无该方向持仓"}
         except Exception as e:
             print(f"[manual close failed] {symbol}: {e}")
-            return {"error": str(e)}
+            return {"ok": False, "error": str(e)}
 
+    @staticmethod
+    def _match_position_algo_order(order: dict, side: str) -> str | None:
+        """判断一条交易所条件单是否属于指定持仓方向，返回 'SL' / 'TP' / None。"""
+        otype = str(order.get("orderType") or order.get("type") or "").upper()
+        close_side = "SELL" if side == "LONG" else "BUY"
+        order_side = str(order.get("side") or "").upper()
+        pos_side = str(order.get("positionSide") or "").upper()
+        if pos_side in ("LONG", "SHORT") and pos_side != side:
+            return None
+        if order_side and order_side != close_side:
+            return None
+        if otype in ("STOP_MARKET", "STOP"):
+            return "SL"
+        if otype in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT"):
+            return "TP"
+        return None
+
+    async def get_all_position_protections(self, force: bool = False) -> dict:
+        """一次性汇总所有当前活跃持仓的止损/止盈条件单，供前端持仓卡片直观展示保护状态。"""
+        now = time.time()
+        cache = getattr(self, "_all_protections_cache", None)
+        if not force and isinstance(cache, dict) and (now - cache.get("ts", 0)) < 10.0:
+            return dict(cache["data"])
+        try:
+            positions = await self.client.get_positions()
+            active = [p for p in positions if float(p.get("positionAmt") or 0) != 0]
+            result_map: dict[str, dict] = {}
+            for p in active:
+                amt = float(p["positionAmt"])
+                sym = str(p["symbol"]).upper()
+                side = "LONG" if amt > 0 else "SHORT"
+                result_map[f"{sym}:{side}"] = {"symbol": sym, "side": side, "sl": [], "tp": []}
+
+            if active and live(self) and not self.client.paper_trading and self.client.live_trading_enabled:
+                raw_orders: list = []
+                try:
+                    fetched = await self.client.get_open_algo_orders()
+                    if isinstance(fetched, list):
+                        raw_orders = fetched
+                except Exception:
+                    # 降级按活跃币种并发拉取
+                    syms = sorted({str(p["symbol"]).upper() for p in active})
+                    batches = await asyncio.gather(
+                        *(self.client.get_open_algo_orders(s) for s in syms),
+                        return_exceptions=True,
+                    )
+                    for b in batches:
+                        if isinstance(b, list):
+                            raw_orders.extend(b)
+
+                for row in raw_orders:
+                    if not isinstance(row, dict):
+                        continue
+                    sym = str(row.get("symbol") or "").upper()
+                    for side in ("LONG", "SHORT"):
+                        key = f"{sym}:{side}"
+                        if key not in result_map:
+                            continue
+                        kind = self._match_position_algo_order(row, side)
+                        if not kind:
+                            continue
+                        entry = {
+                            "algo_id": str(row.get("algoId") or row.get("orderId") or ""),
+                            "trigger_price": float(row.get("triggerPrice") or row.get("stopPrice") or 0),
+                            "quantity": float(row.get("quantity") or row.get("origQty") or 0),
+                            "close_position": str(row.get("closePosition", "")).lower() == "true" or row.get("closePosition") is True,
+                            "status": str(row.get("algoStatus") or row.get("status") or ""),
+                        }
+                        if kind == "SL":
+                            result_map[key]["sl"].append(entry)
+                        else:
+                            result_map[key]["tp"].append(entry)
+
+            payload = {"ok": True, "protections": result_map}
+            self._all_protections_cache = {"ts": now, "data": payload}
+            return payload
+        except Exception as e:
+            return {"ok": False, "protections": {}, "error": f"批量查询保护单失败: {e}"}
+
+    async def get_position_protection(self, symbol: str, side: str | None = None) -> dict:
+        """查询当前持仓及交易所侧已挂的止损/止盈条件单，附带 AI 建议位。"""
+        symbol = str(symbol or "").strip().upper().replace("/", "")
+        side_norm = str(side or "").strip().upper() or None
+        try:
+            positions = await self.client.get_positions()
+            active = [p for p in positions if p["symbol"] == symbol and float(p["positionAmt"]) != 0]
+            target = None
+            for p in active:
+                amt = float(p["positionAmt"])
+                ps = "LONG" if amt > 0 else "SHORT"
+                if side_norm and side_norm != ps:
+                    continue
+                target = {
+                    "symbol": symbol,
+                    "side": ps,
+                    "qty": abs(amt),
+                    "entry_price": float(p.get("entryPrice") or 0),
+                    "mark_price": float(p.get("markPrice") or 0),
+                    "unrealized_pnl": float(p.get("unRealizedProfit") or 0),
+                    "leverage": int(float(p.get("leverage") or 1)),
+                }
+                break
+            if not target:
+                return {"ok": False, "error": f"{symbol} 当前无活跃持仓"}
+
+            sl_orders, tp_orders = [], []
+            if live(self) and not self.client.paper_trading and self.client.live_trading_enabled:
+                raw_algos = await self.client.get_open_algo_orders(symbol)
+                for row in (raw_algos if isinstance(raw_algos, list) else []):
+                    kind = self._match_position_algo_order(row, target["side"])
+                    if not kind:
+                        continue
+                    item = {
+                        "algo_id": str(row.get("algoId") or row.get("orderId") or ""),
+                        "type": str(row.get("orderType") or row.get("type") or ""),
+                        "trigger_price": float(row.get("triggerPrice") or row.get("stopPrice") or 0),
+                        "quantity": float(row.get("quantity") or row.get("origQty") or 0),
+                        "close_position": str(row.get("closePosition", "")).lower() == "true" or row.get("closePosition") is True,
+                        "status": str(row.get("algoStatus") or row.get("status") or ""),
+                    }
+                    if kind == "SL":
+                        sl_orders.append(item)
+                    else:
+                        tp_orders.append(item)
+
+            cached_ai = self.analysis_cache.get(symbol) or {}
+            advice = cached_ai.get("position_advice") or {}
+            if not advice and cached_ai.get("action"):
+                refreshed = self._inject_position(dict(cached_ai), symbol)
+                advice = refreshed.get("position_advice") or {}
+
+            return {
+                "ok": True,
+                "position": target,
+                "sl_orders": sl_orders,
+                "tp_orders": tp_orders,
+                "suggested": {
+                    "trailing_stop": advice.get("trailing_stop"),
+                    "scaled_tp": advice.get("scaled_tp") or [],
+                },
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"查询持仓止盈止损失败: {e}"}
+
+    @serialized
+    async def update_position_protection(
+        self,
+        symbol: str,
+        side: str | None = None,
+        sl: float | None = None,
+        tp: float | None = None,
+        qty: float | None = None,
+        ratio: float | None = None,
+        cancel_sl: bool = False,
+        cancel_tp: bool = False,
+    ) -> dict:
+        """为现有手动实盘持仓设置、调整或撤销交易所侧止损/止盈条件单（先挂新单、再撤旧单）。"""
+        if not live(self) or self.client.paper_trading or not self.client.live_trading_enabled:
+            return {"ok": False, "error": "仅在实盘模式下可调整交易所止盈止损委托"}
+        if getattr(getattr(self, "risk", None), "emergency_stopped", False):
+            return {"ok": False, "error": f"急停生效中（{self.risk.emergency_reason}），请先解除急停"}
+
+        symbol = str(symbol or "").strip().upper().replace("/", "")
+        side_norm = str(side or "").strip().upper() or None
+        gate = boundary(self)
+        if symbol in gate.allowed:
+            return {"ok": False, "error": "该合约为 AI 专属合约，请勿手动修改其保护单"}
+
+        sl_val = None
+        if sl is not None and str(sl).strip() != "":
+            try:
+                sl_val = float(sl)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "止损价格式无效"}
+            if not math.isfinite(sl_val) or sl_val <= 0:
+                return {"ok": False, "error": "止损价必须大于 0"}
+
+        tp_val = None
+        if tp is not None and str(tp).strip() != "":
+            try:
+                tp_val = float(tp)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "止盈价格式无效"}
+            if not math.isfinite(tp_val) or tp_val <= 0:
+                return {"ok": False, "error": "止盈价必须大于 0"}
+
+        if sl_val is None and tp_val is None and not cancel_sl and not cancel_tp:
+            return {"ok": False, "error": "请填写止损价或止盈价，或勾选撤销现有委托"}
+
+        try:
+            positions = await self.client.get_positions()
+            active = [p for p in positions if p["symbol"] == symbol and float(p["positionAmt"]) != 0]
+            if not side_norm and len(active) > 1:
+                return {"ok": False, "error": "存在双向仓位，请明确指定方向"}
+            pos_row = None
+            pos_side = None
+            for p in active:
+                amt = float(p["positionAmt"])
+                ps = "LONG" if amt > 0 else "SHORT"
+                if side_norm and side_norm != ps:
+                    continue
+                pos_row = p
+                pos_side = ps
+                break
+            if not pos_row or not pos_side:
+                return {"ok": False, "error": f"{symbol} 当前无该方向活跃持仓"}
+
+            total_qty = abs(float(pos_row["positionAmt"]))
+            mark_price = float(pos_row.get("markPrice") or 0)
+            if mark_price <= 0:
+                ticker = await self.client.get_ticker(symbol)
+                mark_price = float(ticker.get("lastPrice") or 0)
+            if mark_price <= 0:
+                return {"ok": False, "error": "无法获取当前标记价格，未提交保护单"}
+
+            is_long = pos_side == "LONG"
+            if sl_val is not None:
+                if (is_long and sl_val >= mark_price) or (not is_long and sl_val <= mark_price):
+                    hint = f"低于现价 {mark_price:g}" if is_long else f"高于现价 {mark_price:g}"
+                    return {"ok": False, "error": f"止损/保盈价必须{hint}，避免瞬间触发市价平仓"}
+            if tp_val is not None:
+                if (is_long and tp_val <= mark_price) or (not is_long and tp_val >= mark_price):
+                    hint = f"高于现价 {mark_price:g}" if is_long else f"低于现价 {mark_price:g}"
+                    return {"ok": False, "error": f"止盈价必须{hint}，避免瞬间触发市价平仓"}
+
+            # 计算保护数量（默认整仓，支持按比例/指定数量分批挂单）
+            target_qty = total_qty
+            if qty is not None and str(qty).strip() != "":
+                target_qty = min(float(qty), total_qty)
+            elif ratio is not None:
+                r = float(ratio)
+                r_frac = r / 100.0 if r > 1.0 else r
+                if not math.isfinite(r_frac) or r_frac <= 0 or r_frac > 1.0:
+                    return {"ok": False, "error": "保护数量比例应在 1%~100% 之间"}
+                target_qty = total_qty * r_frac
+            norm_qty = await self.client.normalize_quantity(symbol, target_qty)
+            if (sl_val is not None or tp_val is not None) and (norm_qty <= 0 or not math.isfinite(norm_qty)):
+                return {"ok": False, "error": "保护数量低于交易所最小步长，请调高比例"}
+
+            # 查找现有同方向条件单
+            raw_algos = await self.client.get_open_algo_orders(symbol)
+            old_sl_ids: list[str] = []
+            old_tp_ids: list[str] = []
+            for row in (raw_algos if isinstance(raw_algos, list) else []):
+                kind = self._match_position_algo_order(row, pos_side)
+                oid = str(row.get("algoId") or "")
+                if not oid:
+                    continue
+                if kind == "SL":
+                    old_sl_ids.append(oid)
+                elif kind == "TP":
+                    old_tp_ids.append(oid)
+
+            close_side = "SELL" if is_long else "BUY"
+            tracked_ids = gate.manual_protection.setdefault((symbol, pos_side), set())
+            placed: dict[str, dict] = {}
+            cancelled: list[str] = []
+            warnings: list[str] = []
+
+            # 当选择整仓（>=98.5% 持仓或未传指定数量）时使用 closePosition=true，
+            # 让币安手机 App 持仓卡片的「止盈/止损」栏直接显示该保护单。
+            is_full_pos = (
+                abs(norm_qty - total_qty) / max(total_qty, 1e-12) <= 0.015
+                and (ratio is None or float(ratio) >= 98.5 or (float(ratio) <= 1.0 and float(ratio) >= 0.985))
+            )
+
+            # 先挂新止损，确认后再撤旧止损（零真空期）
+            if sl_val is not None:
+                res_sl = await self.client.place_protective_stop(
+                    symbol, pos_side, "STOP_MARKET", sl_val, close_side,
+                    quantity=None if is_full_pos else norm_qty,
+                    close_position=is_full_pos,
+                )
+                new_id = str(res_sl.get("algoId") or "")
+                if not new_id or res_sl.get("algoStatus") not in ("NEW", "WORKING"):
+                    return {"ok": False, "error": f"止损委托未获交易所确认，原保护单保持不变: {res_sl}"}
+                tracked_ids.add(new_id)
+                placed["sl"] = {"algo_id": new_id, "price": sl_val, "qty": norm_qty, "close_position": is_full_pos}
+                for oid in old_sl_ids:
+                    if oid == new_id:
+                        continue
+                    try:
+                        await self.client.cancel_algo_order(symbol, oid)
+                        tracked_ids.discard(oid)
+                        cancelled.append(oid)
+                    except Exception as exc:
+                        warnings.append(f"旧止损单 {oid} 撤销提示: {exc}")
+            elif cancel_sl:
+                for oid in old_sl_ids:
+                    try:
+                        await self.client.cancel_algo_order(symbol, oid)
+                        tracked_ids.discard(oid)
+                        cancelled.append(oid)
+                    except Exception as exc:
+                        warnings.append(f"撤销止损单 {oid} 失败: {exc}")
+
+            # 先挂新止盈，确认后再撤旧止盈（零真空期）
+            if tp_val is not None:
+                res_tp = await self.client.place_protective_stop(
+                    symbol, pos_side, "TAKE_PROFIT_MARKET", tp_val, close_side,
+                    quantity=None if is_full_pos else norm_qty,
+                    close_position=is_full_pos,
+                )
+                new_id = str(res_tp.get("algoId") or "")
+                if not new_id or res_tp.get("algoStatus") not in ("NEW", "WORKING"):
+                    return {
+                        "ok": False,
+                        "error": f"止盈委托未获交易所确认: {res_tp}",
+                        "placed": placed,
+                    }
+                tracked_ids.add(new_id)
+                placed["tp"] = {"algo_id": new_id, "price": tp_val, "qty": norm_qty, "close_position": is_full_pos}
+                for oid in old_tp_ids:
+                    if oid == new_id:
+                        continue
+                    try:
+                        await self.client.cancel_algo_order(symbol, oid)
+                        tracked_ids.discard(oid)
+                        cancelled.append(oid)
+                    except Exception as exc:
+                        warnings.append(f"旧止盈单 {oid} 撤销提示: {exc}")
+            elif cancel_tp:
+                for oid in old_tp_ids:
+                    try:
+                        await self.client.cancel_algo_order(symbol, oid)
+                        tracked_ids.discard(oid)
+                        cancelled.append(oid)
+                    except Exception as exc:
+                        warnings.append(f"撤销止盈单 {oid} 失败: {exc}")
+
+            self._record_execution_event(
+                "PROTECTION_UPDATE", "success", symbol, pos_side,
+                reason="manual protection update",
+                sl=sl_val, tp=tp_val, qty=norm_qty,
+                cancelled_count=len(cancelled),
+            )
+            self._all_protections_cache = None
+            return {
+                "ok": True,
+                "symbol": symbol,
+                "side": pos_side,
+                "qty": norm_qty,
+                "placed": placed,
+                "cancelled": cancelled,
+                "warnings": warnings,
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"更新止盈止损失败: {e}"}
+
+    @serialized
     @_exclusive_execution(entry=True)
     async def recommend_buy(self, symbol: str, side_en: str, qty, leverage=None):
         """Open a recommendation with exchange step-size normalization and fill diagnostics."""
+        if live(self) and symbol in boundary(self).allowed:
+            return {"error": "AI 专属合约，请选择手动合约"}
         try:
             symbol = self._normalize_symbols([symbol])[0] if self._normalize_symbols([symbol]) else ""
             if not self._trade_symbol_allowed(symbol):
@@ -4967,16 +6273,7 @@ class Trader:
             if execution["executed_qty"] <= 0:
                 return {"error": f"exchange returned {execution['status']} with no executed quantity",
                         **execution}
-            self.tp_state[symbol] = {
-                "side": side_en, "orig_qty": execution["executed_qty"],
-                "tp1": False, "tp2": False, "tp3": False,
-                "mode": "conservative", "entry_time": time.time(),
-            }
-            fill_price = execution["avg_price"] or market_price
-            self.tp_state[symbol]["entry_price"] = fill_price
-            stop = fill_price * (1 + (-1 if side_en == "LONG" else 1) * self.risk.stop_loss_pct / 100)
-            target = fill_price * (1 + (1 if side_en == "LONG" else -1) * self.risk.take_profit_pct / 100)
-            await self._place_protective_orders(symbol, side_en, stop, target)
+            self.tp_state.pop(symbol, None)
             print(f"[recommended order] {side_en} {symbol} qty={execution['executed_qty']} "
                   f"status={execution['status']} order={execution['order_id']}")
             return {"symbol": symbol, "side": side_en, "qty": execution["executed_qty"],
@@ -5023,10 +6320,38 @@ class Trader:
         symbol = norm[0] if norm else ""
         if not symbol:
             return {"error": "无效合约代码"}
+        has_explicit_side = bool(
+            side and str(side).upper() in ("LONG", "SHORT", "BUY", "SELL", "做多", "做空")
+        )
         try:
             result = await self._one_click_analysis(symbol)
         except Exception as e:
-            return {"error": f"策略分析失败: {e}"}
+            if not has_explicit_side:
+                return {"error": f"策略分析失败: {e}"}
+            # 人工已显式指定方向时（例如市场机会/选币雷达直开），优先从缓存或实时Ticker获取价格兜底，不阻断人工下单
+            cached = (getattr(self, "latest_result", None) or {}).get(symbol) or {}
+            cached_ind = dict(cached.get("indicators") or {})
+            fallback_price = float(cached_ind.get("price") or 0)
+            if fallback_price <= 0:
+                fallback_price = float(((getattr(self, "latest_klines", None) or {}).get(symbol) or {}).get("close") or 0)
+            if fallback_price <= 0:
+                try:
+                    ticker = await self.client.get_ticker(symbol)
+                    fallback_price = float(ticker.get("lastPrice", 0) or 0)
+                except Exception:
+                    fallback_price = 0.0
+            if fallback_price <= 0:
+                return {"error": f"行情价格暂不可用: {e}"}
+            cached_ind["price"] = fallback_price
+            if not cached_ind.get("atr"):
+                cached_ind["atr"] = fallback_price * 0.015
+            result = {
+                "signal": 0,
+                "score": cached.get("score", 0),
+                "reason": "人工指定方向下单（行情缓存直连）",
+                "indicators": cached_ind,
+                "factors": cached.get("factors", []),
+            }
         signal = int(result.get("signal", 0))
 
         # 方向判定: 支持手动指定或默认使用策略推荐方向
@@ -5050,8 +6375,10 @@ class Trader:
         try:
             account = await self.client.get_account()
             balance = float(account.get("totalWalletBalance", 0) or 0)
+            available_balance = float(account.get("availableBalance", balance) or 0)
         except Exception:
             balance = 1000.0
+            available_balance = 1000.0
         if price <= 0:
             return {"error": "价格无效, 无法计算仓位"}
         pm = self._position_management_cfg()
@@ -5070,10 +6397,63 @@ class Trader:
             size_pct = self._entry_size_pct(0.5, 0.05)
             notional = self._planned_entry_notional(balance, size_pct, lev)
 
+        min_notional = 0.0
+        step_size = None
+        tick_size = None
+        rule_fn = getattr(self.client, "_quantity_rule", None)
+        if callable(rule_fn):
+            try:
+                rule_res = await rule_fn(symbol)
+                if isinstance(rule_res, (tuple, list)) and len(rule_res) >= 4:
+                    step_size = str(rule_res[0])
+                    min_notional = float(rule_res[3] or 0)
+            except Exception:
+                pass
+        tick_fn = getattr(self.client, "_price_tick", None)
+        if callable(tick_fn):
+            try:
+                tick_res = await tick_fn(symbol)
+                if tick_res is not None:
+                    tick_size = str(tick_res)
+            except Exception:
+                pass
+
         exec_cfg = self._execution_cfg()
         buffer = float(exec_cfg.get("min_notional_buffer_pct", 2.0))
-        qty = await self.client.quantity_for_notional(symbol, price, notional * (1 + buffer / 100))
-        planned_notional = qty * price
+        if margin is not None and float(margin) > 0:
+            # 人工指定保证金时按预算向下规整步长，避免 +2% buffer 与 ROUND_UP 导致实际保证金必然超支而被拒
+            qty = 0.0
+            norm_fn = getattr(self.client, "normalize_quantity", None)
+            used_floor_norm = False
+            if callable(norm_fn) and callable(rule_fn) and step_size is not None:
+                try:
+                    raw_norm = await norm_fn(symbol, notional / price)
+                    if isinstance(raw_norm, (int, float)):
+                        qty = float(raw_norm)
+                        used_floor_norm = True
+                except Exception:
+                    used_floor_norm = False
+            if used_floor_norm:
+                planned_notional = qty * price
+                if qty <= 0 or (min_notional > 0 and planned_notional < min_notional):
+                    floor_notional = max(min_notional, float(step_size or 0) * price)
+                    req_margin = floor_notional / lev if lev else floor_notional
+                    return {
+                        "error": (
+                            f"所填保证金 {float(margin):.2f} USDT 低于交易所最小下单额 "
+                            f"{floor_notional:.2f} USDT（当前 {lev}× 至少需保证金 {req_margin:.2f} USDT）"
+                        ),
+                        "score": result.get("score", 0),
+                        "price": price,
+                        "min_notional": round(floor_notional, 4),
+                        "required_margin": round(req_margin, 4),
+                    }
+            else:
+                qty = await self.client.quantity_for_notional(symbol, price, notional)
+                planned_notional = qty * price
+        else:
+            qty = await self.client.quantity_for_notional(symbol, price, notional * (1 + buffer / 100))
+            planned_notional = qty * price
         actual_margin = planned_notional / lev if lev else planned_notional
 
         strategy_leverage_cap = min(max_leverage, int(pm.get("swing_max_leverage", 6)))
@@ -5130,6 +6510,11 @@ class Trader:
             "margin": round(actual_margin, 2),
             "qty": round(qty, 8),
             "notional": round(planned_notional, 4),
+            "balance": round(balance, 2),
+            "available_balance": round(available_balance, 2),
+            "min_notional": round(min_notional, 4) if min_notional > 0 else None,
+            "step_size": step_size,
+            "tick_size": tick_size,
             "sl": sl,
             "tp1": tp1,
             "tp2": tp2,
@@ -5143,43 +6528,624 @@ class Trader:
 
     async def rank_one_click_open(self, symbol: str, max_price: float = None,
                                   leverage: int = None, margin: float = None,
-                                  side: str = None, sl: float = None, tp: float = None) -> dict:
-        """榜单一键下单: 支持自定义杠杆、仓位保证金、多空方向与止损止盈"""
+                                  side: str = None, sl: float = None, tp: float = None,
+                                  margin_mode: str = None,
+                                  optional_protection: bool = False) -> dict:
+        """榜单一键下单: 支持自定义杠杆、仓位保证金、全仓/逐仓、多空方向与可选止损止盈"""
+        quote_requested = time.time()
         preview = await self.rank_order_preview(
             symbol, max_price=max_price, leverage=leverage, margin=margin, side=side
         )
         if not preview.get("ok"):
             return preview
+        if live(self) and margin is not None:
+            raw_lev = float(preview.get("leverage") or 1)
+            raw_margin = float(preview.get("notional") or 0) / raw_lev if raw_lev else float(preview.get("margin") or 0)
+            if raw_margin > float(margin) * 1.01 + 0.02:
+                min_n = preview.get("min_notional")
+                if min_n and float(min_n) > float(margin) * raw_lev:
+                    need_m = float(min_n) / raw_lev
+                    return {
+                        "error": f"交易所最小下单额为 {float(min_n):g} USDT（当前 {int(raw_lev)}× 至少需保证金 {need_m:.2f} USDT）",
+                        "preview": preview,
+                    }
+                return {
+                    "error": f"规整数量后需保证金 {raw_margin:.2f} USDT，超过所填 {float(margin):.2f} USDT，请核对金额",
+                    "preview": preview,
+                }
         symbol = preview["symbol"]
         side_en = preview["side"]
         signal = 1 if side_en == "LONG" else -1
         price = preview["price"]
 
+        norm_mm = str(margin_mode or "").strip().upper()
+        if norm_mm not in ("CROSSED", "ISOLATED"):
+            norm_mm = None
+
+        optional_protection = optional_protection or live(self)
+        effective_sl = sl if (sl is not None or optional_protection) else preview["sl"]
+        effective_tp = tp if (tp is not None or optional_protection) else preview["tp1"]
+
         candidate_ctx = {
+            "verified_quote_ts": quote_requested,
             "score": preview["score"],
             "base_score": preview["score"],
             "indicators": {"atr_pct": preview.get("atr_pct") or 0},
             "recommendation": {
-                "sl": sl if sl is not None else preview["sl"],
-                "tp1": tp if tp is not None else preview["tp1"],
-                "tp2": preview["tp2"],
+                "sl": effective_sl,
+                "tp1": effective_tp,
+                "tp2": effective_tp if optional_protection else preview["tp2"],
             },
             "factors": preview.get("factors", []),
             "custom_leverage": preview["leverage"],
             "custom_margin": preview["margin"],
             "custom_notional": preview["notional"],
-            "custom_sl": sl if sl is not None else preview["sl"],
-            "custom_tp": tp if tp is not None else preview["tp1"],
+            "custom_qty": preview.get("qty"),
+            "custom_sl": effective_sl,
+            "custom_tp": effective_tp,
+            "manual_optional_protection": optional_protection,
         }
+        if norm_mm:
+            candidate_ctx["custom_margin_mode"] = norm_mm
         result = await self._execute_signal(
             symbol, signal, price, mode="conservative",
             candidate_context=candidate_ctx,
             force=True,
         )
         if not result:
-            return {"error": "下单被风控/过滤拦截, 请查看执行诊断", "preview": preview}
+            return {"error": "人工下单未能执行，请检查当前交易模式或连接状态", "preview": preview}
+        if result.get("error"):
+            result.setdefault("preview", preview)
+            return result
         result["preview"] = preview
         return result
+
+    def _hybrid_control_cfg(self) -> dict:
+        """读取混合控制配置；兼容未注入配置的轻量单测实例。"""
+        cfg = getattr(self, "cfg", None)
+        if not isinstance(cfg, dict):
+            return {"enabled": False}
+        hc = cfg.get("hybrid_control")
+        if not isinstance(hc, dict):
+            return {"enabled": False}
+        return _deep_merge(_DEFAULT_HYBRID_CONTROL, hc)
+
+    def _get_decision_router(self) -> DecisionRouter:
+        router = getattr(self, "decision_router", None)
+        if router is None:
+            router = DecisionRouter(getattr(self, "cfg", {}))
+            self.decision_router = router
+        return router
+
+    def _get_approval_queue(self) -> ApprovalQueue:
+        q = getattr(self, "approval_queue", None)
+        if q is None:
+            q = ApprovalQueue(storage_path=DATA_DIR / "pending_approvals.json", cfg=getattr(self, "cfg", {}))
+            self.approval_queue = q
+        return q
+
+    def _get_distribution_radar(self) -> DistributionRadar:
+        radar = getattr(self, "distribution_radar", None)
+        if radar is None:
+            radar = DistributionRadar(getattr(self, "cfg", {}))
+            self.distribution_radar = radar
+        return radar
+
+    def get_hybrid_control_config(self) -> dict:
+        cfg = getattr(self, "cfg", None)
+        if isinstance(cfg, dict) and isinstance(cfg.get("hybrid_control"), dict):
+            return _deep_merge(_DEFAULT_HYBRID_CONTROL, cfg["hybrid_control"])
+        merged = copy.deepcopy(_DEFAULT_HYBRID_CONTROL)
+        merged["enabled"] = False
+        return merged
+
+    def update_hybrid_control_config(self, patch: dict) -> dict:
+        if not isinstance(getattr(self, "cfg", None), dict):
+            self.cfg = {}
+        current = self.get_hybrid_control_config()
+        updated = _deep_merge(current, patch if isinstance(patch, dict) else {})
+        self.cfg["hybrid_control"] = updated
+        self._get_decision_router().update_config(self.cfg)
+        self._get_approval_queue().update_config(self.cfg)
+        self._get_distribution_radar().update_config(self.cfg)
+        sizer = getattr(self, "position_sizer", None)
+        if sizer is not None:
+            sizer.update_config(self.cfg)
+        return copy.deepcopy(updated)
+
+    def inject_onchain_alert(self, symbol: str, alert: dict) -> dict:
+        """注入链上异动告警（大额转入交易所/解锁/做市商充币），并刷新该标的雷达报告。"""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return {"ok": False, "error": "缺少交易对符号"}
+        if not hasattr(self, "onchain_alerts") or not isinstance(self.onchain_alerts, dict):
+            self.onchain_alerts = {}
+        now_ts = time.time()
+        record = {
+            "type": str((alert or {}).get("type") or "exchange_inflow").strip().lower(),
+            "severity": str((alert or {}).get("severity") or "high").strip().lower(),
+            "summary": str((alert or {}).get("summary") or f"{sym} 监测到链上大额转入交易所异动"),
+            "timestamp": float((alert or {}).get("timestamp") or now_ts),
+        }
+        existing = [
+            a for a in self.onchain_alerts.get(sym, [])
+            if now_ts - float(a.get("timestamp", now_ts)) <= 21600
+        ]
+        existing.append(record)
+        self.onchain_alerts[sym] = existing[-20:]
+        report = self.evaluate_symbol_distribution(sym, side="LONG")
+        return {"ok": True, "symbol": sym, "alert": record, "report": report}
+
+    def _active_onchain_alerts(self, symbol: str) -> list[dict]:
+        alerts_map = getattr(self, "onchain_alerts", None) or {}
+        now_ts = time.time()
+        return [
+            a for a in alerts_map.get(str(symbol or "").upper(), [])
+            if now_ts - float(a.get("timestamp", now_ts)) <= 21600
+        ]
+
+    def evaluate_symbol_distribution(
+        self,
+        symbol: str,
+        side: str = "LONG",
+        *,
+        sentiment: dict | None = None,
+        price_change_1h: float | None = None,
+        volume_surge: float | None = None,
+        upper_wick_ratio: float | None = None,
+        funding_rate: float | None = None,
+    ) -> dict:
+        """结合盘面微观指标、衍生品多空比与链上告警评估主力出货风险。"""
+        sym = str(symbol or "").strip().upper()
+        cache = (getattr(self, "klines_cache", None) or {}).get(sym) or {}
+        closes = list(cache.get("closes") or [])
+        highs = list(cache.get("highs") or [])
+        lows = list(cache.get("lows") or [])
+        volumes = list(cache.get("volumes") or [])
+
+        if price_change_1h is None:
+            if len(closes) >= 5 and float(closes[-5] or 0) > 0:
+                price_change_1h = (float(closes[-1]) - float(closes[-5])) / float(closes[-5]) * 100.0
+            else:
+                price_change_1h = 0.0
+
+        if volume_surge is None:
+            if len(volumes) >= 12:
+                avg_v = sum(float(v or 0) for v in volumes[-12:-1]) / 11.0
+                volume_surge = (float(volumes[-1] or 0) / avg_v) if avg_v > 0 else 1.0
+            else:
+                volume_surge = 1.0
+
+        if upper_wick_ratio is None:
+            if len(closes) >= 2 and len(highs) >= 1 and len(lows) >= 1:
+                hi = float(highs[-1] or 0)
+                lo = float(lows[-1] or 0)
+                span = hi - lo
+                body_top = max(float(closes[-2] or 0), float(closes[-1] or 0))
+                upper_wick_ratio = max(0.0, min(1.0, (hi - body_top) / span)) if span > 0 else 0.0
+            else:
+                upper_wick_ratio = 0.0
+
+        sent = sentiment
+        if not sent:
+            sent = (getattr(self, "latest_smart_money", None) or {}).get(sym)
+        if funding_rate is None:
+            funding_rate = (getattr(self, "funding_rates", None) or {}).get(sym)
+
+        report = self._get_distribution_radar().evaluate(
+            sentiment=sent,
+            price_change_1h=float(price_change_1h),
+            volume_surge=float(volume_surge),
+            upper_wick_ratio=float(upper_wick_ratio),
+            funding_rate=funding_rate,
+            onchain_alerts=self._active_onchain_alerts(sym),
+            side=side,
+        )
+        if not hasattr(self, "latest_distribution_reports") or not isinstance(self.latest_distribution_reports, dict):
+            self.latest_distribution_reports = {}
+        self.latest_distribution_reports[sym] = report
+        return report
+
+    async def _current_price_for_approval(self, symbol: str, fallback: float = 0.0) -> float:
+        sym = str(symbol or "").upper()
+        latest = (getattr(self, "latest_klines", None) or {}).get(sym) or {}
+        if float(latest.get("close") or 0) > 0:
+            return float(latest["close"])
+        cache = (getattr(self, "klines_cache", None) or {}).get(sym) or {}
+        closes = cache.get("closes") or []
+        if closes and float(closes[-1] or 0) > 0:
+            return float(closes[-1])
+        try:
+            ticker = await self.client.get_ticker(sym)
+            if float((ticker or {}).get("lastPrice") or 0) > 0:
+                return float(ticker["lastPrice"])
+        except Exception:
+            pass
+        return float(fallback or 0.0)
+
+    async def approve_pending_action(
+        self,
+        approval_id: str,
+        *,
+        size_ratio: float = 1.0,
+        custom_margin_u: float | None = None,
+    ) -> dict:
+        """人工批准待确认队列中的开仓/加仓/减仓动作（含防追高漂移与硬风控二次校验）。"""
+        queue = self._get_approval_queue()
+        pending_list = queue.list_pending()
+        target_preview = next((it for it in pending_list if it.get("approval_id") == approval_id), None)
+        if target_preview is None:
+            res = queue.approve(approval_id, current_price=0.0, size_ratio=size_ratio, custom_margin_u=custom_margin_u)
+            return res
+
+        symbol = str(target_preview.get("symbol") or "").upper()
+        sig_price = float(target_preview.get("signal_price") or 0.0)
+        cur_price = await self._current_price_for_approval(symbol, fallback=sig_price)
+        res = queue.approve(
+            approval_id,
+            current_price=cur_price,
+            size_ratio=size_ratio,
+            custom_margin_u=custom_margin_u,
+        )
+        if not res.get("ok"):
+            return res
+
+        item = res["item"]
+        action = str(item.get("action") or "open").lower()
+        side = str(item.get("side") or "LONG").upper()
+        approved_margin = float(res.get("approved_margin_u") or item.get("suggested_margin_u") or 0.0)
+        approved_ratio = float(res.get("approved_size_ratio") or 1.0)
+        lev = max(1, int(item.get("suggested_leverage") or getattr(self, "leverage", 3) or 3))
+        snap = item.get("plan_snapshot") or {}
+
+        if action == "open":
+            if getattr(self, "trading_mode", "") == "READONLY":
+                return {"ok": False, "error": "系统当前处于只读模式(READONLY)，已物理锁定下单功能", "approval": res}
+            ctx = {
+                "from_approval": True,
+                "score": float(snap.get("score", 60) or 60),
+                "base_score": float(snap.get("score", 60) or 60),
+                "indicators": snap.get("indicators") or {},
+                "recommendation": snap.get("recommendation") or {},
+                "custom_leverage": lev,
+                "custom_margin": approved_margin,
+                "custom_notional": approved_margin * lev,
+            }
+            exec_res = await self._execute_signal(
+                symbol,
+                1 if side == "LONG" else -1,
+                cur_price or sig_price,
+                mode=str(snap.get("mode") or "conservative"),
+                candidate_context=ctx,
+                force=True,
+            )
+            if not exec_res or not exec_res.get("ok"):
+                return {"ok": False, "approval": res, "error": (exec_res or {}).get("error", "审批未成交")}
+            return {"ok": True, "approval": res, "execution": exec_res}
+
+        if action == "scale_in":
+            if getattr(self, "trading_mode", "") == "READONLY":
+                return {"ok": False, "error": "系统当前处于只读模式(READONLY)，已物理锁定下单功能", "approval": res}
+            try:
+                account = await self.client.get_account()
+                balance = float(account["totalWalletBalance"])
+                positions = await self.client.get_positions()
+                open_positions = [x for x in positions if float(x["positionAmt"]) != 0]
+                can_open, reason = self.risk.can_open(
+                    self._bot_managed_position_count(open_positions), balance=balance
+                )
+                if not can_open:
+                    return {"ok": False, "error": f"硬风控拦截加仓: {reason}", "approval": res}
+                add_notional = approved_margin * lev
+                add_qty_raw = (add_notional / cur_price) if cur_price > 0 else 0.0
+                add_qty = await self.client.normalize_quantity(symbol, add_qty_raw)
+                if add_qty <= 0:
+                    return {"ok": False, "error": "加仓数量经交易所精度规范化后为 0", "approval": res}
+                order = await self._managed_add(symbol, side, add_qty)
+                execution = self._order_execution(order)
+                if execution["executed_qty"] <= 0:
+                    return {"ok": False, "error": "加仓下单未成交", "approval": res, "execution": execution}
+                fill_price = execution["avg_price"] or cur_price
+                st = self.tp_state.setdefault(symbol, {"side": side, "orig_qty": 0.0})
+                st["orig_qty"] = float(st.get("orig_qty") or 0.0) + execution["executed_qty"]
+                st["add_count"] = int(st.get("add_count", 0)) + 1
+                st["budget_used_pct"] = min(1.0, float(st.get("budget_used_pct", 0.4)) + 0.35 * approved_ratio)
+                entry_p = float(snap.get("entry_price") or fill_price)
+                atr_val = float(snap.get("atr") or (fill_price * 0.02))
+                be = entry_p * 1.001 if side == "LONG" else entry_p * 0.999
+                tp = fill_price + atr_val * 2.5 if side == "LONG" else fill_price - atr_val * 2.5
+                await self._place_protective_orders(symbol, side, be, tp)
+                journal.record_open(symbol, side, execution["executed_qty"], fill_price, lev, round(approved_margin, 2), 0)
+                self._record_execution_event(
+                    "OPEN", "success", symbol, side, "人工批准加仓",
+                    f"比例{approved_ratio * 100:.0f}%, 保证金{approved_margin:.2f}U",
+                    executed_qty=execution["executed_qty"], avg_price=fill_price,
+                )
+                return {"ok": True, "approval": res, "execution": execution}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "approval": res}
+
+        if action == "scale_out":
+            try:
+                await self._sync_pending_limit_protections()
+                positions = await self.client.get_positions()
+                pos = next((p for p in positions if p.get("symbol") == symbol and
+                            float(p.get("positionAmt", 0)) * (1 if side == "LONG" else -1) > 0), None)
+                if pos is None:
+                    return {"ok": False, "error": f"{symbol} 当前无活跃持仓", "approval": res}
+                amt = abs(float(pos["positionAmt"]))
+                close_qty = round(amt * approved_ratio, 8)
+                close_res = await self._close_pos(
+                    symbol, side, close_qty, f"人工批准减仓({approved_ratio * 100:.0f}%)",
+                    entry_price=float(pos.get("entryPrice") or 0),
+                    exit_price=cur_price,
+                )
+                return {"ok": bool(close_res.get("ok")), "approval": res, "execution": close_res}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "approval": res}
+
+        return {"ok": False, "error": f"不支持的审批动作类型: {action}", "approval": res}
+
+    def reject_pending_action(
+        self,
+        approval_id: str,
+        *,
+        reason: str = "人工拒绝",
+        cooldown_sec: int = 0,
+    ) -> dict:
+        """人工拒绝待审批项，并可选写入标的级冷却期。"""
+        res = self._get_approval_queue().reject(approval_id, reason=reason, cooldown_sec=cooldown_sec)
+        if res.get("ok") and int(cooldown_sec or 0) > 0:
+            item = res.get("item") or {}
+            sym = str(item.get("symbol") or "").upper()
+            if sym:
+                if not hasattr(self, "_cooldown_until") or not isinstance(self._cooldown_until, dict):
+                    self._cooldown_until = {}
+                self._cooldown_until[sym] = time.time() + int(cooldown_sec)
+        return res
+
+    def _notifications_cfg(self) -> dict:
+        cfg = getattr(self, "cfg", None)
+        raw = cfg.get("notifications") if isinstance(cfg, dict) and isinstance(cfg.get("notifications"), dict) else {}
+        return _deep_merge(_DEFAULT_NOTIFICATIONS, raw)
+
+    def _get_onchain_fetcher(self) -> OnchainAlertFetcher:
+        fetcher = getattr(self, "onchain_fetcher", None)
+        if fetcher is None:
+            notif = self._notifications_cfg()
+            fetcher = OnchainAlertFetcher(
+                proxy=(getattr(self, "cfg", {}) or {}).get("proxy"),
+                channels=notif["anomaly_digest"].get("onchain_channels"),
+            )
+            self.onchain_fetcher = fetcher
+        return fetcher
+
+    def _get_email_notifier(self) -> EmailNotifier:
+        notifier = getattr(self, "email_notifier", None)
+        if notifier is None:
+            notifier = EmailNotifier(getattr(self, "cfg", {}))
+            self.email_notifier = notifier
+        return notifier
+
+    def get_notification_config(self, *, masked: bool = True) -> dict:
+        notif = self._notifications_cfg()
+        if masked:
+            em = notif.get("email") or {}
+            raw_pwd = str(em.get("password") or "")
+            em["has_password"] = bool(raw_pwd)
+            em["password"] = "***" if raw_pwd else ""
+        return notif
+
+    def update_notification_config(self, patch: dict) -> dict:
+        if not isinstance(getattr(self, "cfg", None), dict):
+            self.cfg = {}
+        current = self._notifications_cfg()
+        incoming = copy.deepcopy(patch) if isinstance(patch, dict) else {}
+        inc_email = incoming.get("email")
+        if isinstance(inc_email, dict):
+            pwd_val = inc_email.get("password")
+            if _is_masked_credential(pwd_val):
+                inc_email.pop("password", None)
+            if isinstance(inc_email.get("to_emails"), str):
+                inc_email["to_emails"] = [
+                    x.strip() for x in inc_email["to_emails"].replace(";", ",").split(",") if x.strip()
+                ]
+        inc_digest = incoming.get("anomaly_digest")
+        if isinstance(inc_digest, dict):
+            if isinstance(inc_digest.get("schedule_times"), str):
+                inc_digest["schedule_times"] = [
+                    x.strip() for x in inc_digest["schedule_times"].replace("，", ",").split(",") if x.strip()
+                ]
+            if isinstance(inc_digest.get("onchain_channels"), str):
+                inc_digest["onchain_channels"] = [
+                    x.strip().lstrip("@") for x in inc_digest["onchain_channels"].replace("，", ",").split(",") if x.strip()
+                ]
+        updated = _deep_merge(current, incoming)
+        self.cfg["notifications"] = updated
+        self._get_email_notifier().update_config(self.cfg)
+        self._get_onchain_fetcher().update_settings(
+            proxy=self.cfg.get("proxy"),
+            channels=updated["anomaly_digest"].get("onchain_channels"),
+        )
+        return self.get_notification_config(masked=True)
+
+    async def send_test_notification_email(self) -> dict:
+        notifier = self._get_email_notifier()
+        return await notifier.send_email(
+            "测试邮件 · 苍穹量枢异动推送链路正常",
+            "您好！这是一封来自苍穹量枢的测试邮件。收到此邮件说明 SMTP 邮箱推送配置已就绪，系统将在每天设定时间为您自动推送高波动币主力出货雷达与链上异动简报。",
+            ignore_enabled=True,
+        )
+
+    async def run_anomaly_digest_now(self, *, send_email: bool = True, reason: str = "定时全量巡检") -> dict:
+        """执行一次低频全自动异动巡检（链上公开源 + 币安衍生品微观数据），并可选发送邮件简报。"""
+        notif = self._notifications_cfg()
+        digest_cfg = notif.get("anomaly_digest") or {}
+        max_syms = max(1, int(digest_cfg.get("max_scan_symbols", 12)))
+
+        pos_syms: list[str] = []
+        balance = None
+        upnl = None
+        open_pos = []
+        try:
+            acc = await self.client.get_account()
+            balance = float(acc.get("totalWalletBalance") or 0)
+            upnl = float(acc.get("totalUnrealizedProfit") or 0)
+        except Exception:
+            pass
+        try:
+            positions = await self.client.get_positions()
+            open_pos = [p for p in (positions or []) if abs(float(p.get("positionAmt") or 0)) > 1e-8]
+            pos_syms = [str(p["symbol"]).upper() for p in open_pos if p.get("symbol")]
+        except Exception:
+            pos_syms = list(getattr(self, "position_symbols", []) or [])
+
+        pos_set = set(pos_syms)
+        candidates = list(dict.fromkeys(pos_syms + list(self.watch_symbols() or [])))
+        if not candidates:
+            candidates = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+        scan_symbols = candidates[:max_syms]
+
+        # 1. 自动抓取免费链上异动与币安官方公告
+        announcements: list[dict] = []
+        try:
+            if hasattr(self, "news_fetcher") and self.news_fetcher:
+                announcements = await self.news_fetcher.fetch_binance_announcements()
+        except Exception:
+            announcements = []
+
+        matched_alerts: list[dict] = []
+        try:
+            matched_alerts = await self._get_onchain_fetcher().collect_alerts(
+                scan_symbols, announcements=announcements
+            )
+            for al in matched_alerts:
+                sym = str(al.get("symbol") or "").upper()
+                if sym:
+                    # 按摘要去重后再写入
+                    existing_sums = {a.get("summary") for a in self._active_onchain_alerts(sym)}
+                    if al.get("summary") not in existing_sums:
+                        self.inject_onchain_alert(sym, al)
+        except Exception:
+            matched_alerts = []
+
+        # 2. 并发拉取衍生品微观数据并评估主力出货雷达
+        reports: list[dict] = []
+        sent_fetcher = getattr(self, "market_sentiment", None)
+        if sent_fetcher is not None:
+            sem = asyncio.Semaphore(4)
+
+            async def _fetch_sent(sym: str):
+                async with sem:
+                    try:
+                        return sym, await sent_fetcher.get_derivatives(sym)
+                    except Exception:
+                        return sym, None
+
+            sent_results = await asyncio.gather(*[_fetch_sent(s) for s in scan_symbols], return_exceptions=True)
+            for res in sent_results:
+                if isinstance(res, tuple) and res[1]:
+                    if not hasattr(self, "latest_smart_money") or not isinstance(self.latest_smart_money, dict):
+                        self.latest_smart_money = {}
+                    self.latest_smart_money[res[0]] = res[1]
+
+        for sym in scan_symbols:
+            side = "LONG"
+            for p in open_pos:
+                if str(p.get("symbol") or "").upper() == sym:
+                    side = "LONG" if float(p.get("positionAmt") or 0) > 0 else "SHORT"
+                    break
+            rep = self.evaluate_symbol_distribution(sym, side=side)
+            rep_copy = dict(rep)
+            rep_copy["symbol"] = sym
+            rep_copy["in_position"] = sym in pos_set
+            reports.append(rep_copy)
+
+        reports.sort(key=lambda r: (0 if r.get("in_position") else 1, -int(r.get("score", 0))))
+        snapshot = {
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "reason": reason,
+            "balance": balance,
+            "unrealized_pnl": upnl,
+            "reports": reports,
+            "onchain_alerts": matched_alerts,
+            "pending_approvals": self._get_approval_queue().list_pending(),
+        }
+        self._last_digest_report = snapshot
+
+        email_result: dict = {"ok": False, "skipped": True, "reason": "未触发发送"}
+        if send_email:
+            notifier = self._get_email_notifier()
+            ready, msg = notifier.is_ready()
+            if ready:
+                subj, text_body, html_body = build_anomaly_digest_email(snapshot)
+                email_result = await notifier.send_email(subj, text_body, html_body)
+            else:
+                email_result = {"ok": False, "skipped": True, "reason": msg}
+
+        return {
+            "ok": True,
+            "snapshot": snapshot,
+            "email": email_result,
+        }
+
+    async def _anomaly_digest_loop(self):
+        """低频定时异动巡检循环：按每日设定时刻推送邮箱简报，并轻检持仓突发高危。"""
+        last_urgent_check = 0.0
+        while self.running:
+            try:
+                await asyncio.sleep(60)
+                if not self.running:
+                    break
+                notif = self._notifications_cfg()
+                digest_cfg = notif.get("anomaly_digest") or {}
+                if not digest_cfg.get("enabled", True):
+                    continue
+
+                now_dt = datetime.now()
+                hhmm = now_dt.strftime("%H:%M")
+                slot_key = now_dt.strftime("%Y-%m-%d %H:%M")
+                schedule_times = {
+                    str(t).strip() for t in (digest_cfg.get("schedule_times") or []) if str(t).strip()
+                }
+                if hhmm in schedule_times and slot_key not in self._digest_sent_slots:
+                    self._digest_sent_slots.add(slot_key)
+                    if len(self._digest_sent_slots) > 48:
+                        self._digest_sent_slots = {s for s in self._digest_sent_slots if s.startswith(now_dt.strftime("%Y-%m-%d"))}
+                    await self.run_anomaly_digest_now(send_email=True, reason=f"每日定时简报 ({hhmm})")
+                    last_urgent_check = time.time()
+                    continue
+
+                # 每 30 分钟对已有活跃持仓做一次静默雷达检查，仅当突发高危出货且冷却到期时推送紧急提醒
+                now_ts = time.time()
+                if digest_cfg.get("urgent_push_on_danger", True) and now_ts - last_urgent_check >= 1800:
+                    last_urgent_check = now_ts
+                    cooldown_sec = max(1800, int(digest_cfg.get("urgent_cooldown_sec", 14400)))
+                    pos_syms = list(getattr(self, "position_symbols", []) or [])
+                    urgent_hits: list[dict] = []
+                    for sym in pos_syms:
+                        rep = self.evaluate_symbol_distribution(sym, side="LONG")
+                        if rep.get("level") == "danger":
+                            last_sent = float(self._urgent_email_sent_at.get(sym, 0.0))
+                            if now_ts - last_sent >= cooldown_sec:
+                                self._urgent_email_sent_at[sym] = now_ts
+                                urgent_hits.append({"symbol": sym, **rep, "in_position": True})
+                    if urgent_hits:
+                        notifier = self._get_email_notifier()
+                        ready, _ = notifier.is_ready()
+                        if ready:
+                            subj, text_body, html_body = build_anomaly_digest_email({
+                                "generated_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                                "reason": "持仓突发高危出货紧急预警",
+                                "reports": urgent_hits,
+                                "onchain_alerts": [],
+                                "pending_approvals": self._get_approval_queue().list_pending(),
+                            })
+                            await notifier.send_email(subj, text_body, html_body)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                print(f"[异动巡检] 后台异常: {exc}")
 
     async def get_status(self) -> dict:
         """获取当前状态"""
@@ -5192,6 +7158,8 @@ class Trader:
                 "available_balance": float(account.get("availableBalance", 0)),
                 "margin_ratio": float(account.get("totalMarginBalance", 0)),
                 "positions": open_pos,
+                "positions_stale": getattr(self, "positions_stale", False),
+                "ai_symbols": sorted(boundary(self).allowed),
                 "running": self.running,
                 "auto_trade": self.auto_trade,
                 "live_trading_enabled": self.live_trading_enabled,
@@ -5213,7 +7181,11 @@ class Trader:
                 },
                 "symbols": self.symbols,
                 "trade_symbols": self.symbols,
-                "all_symbols": self.watch_symbols(),
+                "all_symbols": list(dict.fromkeys(
+                    self.watch_symbols()
+                    + (["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"]
+                       if self._market_selection_cfg().get("allow_all_symbols", False) or not self.symbols else [])
+                )),
                 "liquidity": self._liquidity_cfg(),
                 "market_selection": self._market_selection_cfg(),
                 "interval": self.interval,
@@ -5232,10 +7204,16 @@ class Trader:
                 "entry_decision_mode": self.entry_decision_mode,
                 "typesafe_enabled": (self.entry_decision_mode in ("typesafe_jev", "typesafe_evaluator", "typesafe_hybrid", "hybrid")) or bool(getattr(self.typesafe_engine, "enabled", False)),
                 "autonomous_hunter_enabled": (self.entry_decision_mode in ("typesafe_hybrid", "typesafe_autonomous", "hybrid")) and bool(getattr(self.typesafe_engine, "autonomous_enabled", False)),
+                "pending_approvals": self._get_approval_queue().list_pending(),
+                "hybrid_control": self.get_hybrid_control_config(),
+                "distribution_radar": dict(getattr(self, "latest_distribution_reports", {})),
             }
         except Exception as e:
             return {
                 "error": str(e),
+                "positions": getattr(self, "_last_positions", []),
+                "positions_stale": True,
+                "ai_symbols": sorted(boundary(self).allowed),
                 "running": self.running,
                 "auto_trade": self.auto_trade,
                 "live_trading_enabled": self.live_trading_enabled,
@@ -5250,6 +7228,9 @@ class Trader:
                 "entry_decision_mode": self.entry_decision_mode,
                 "typesafe_enabled": (self.entry_decision_mode in ("typesafe_jev", "typesafe_evaluator", "typesafe_hybrid", "hybrid")) or bool(getattr(self.typesafe_engine, "enabled", False)),
                 "autonomous_hunter_enabled": (self.entry_decision_mode in ("typesafe_hybrid", "typesafe_autonomous", "hybrid")) and bool(getattr(self.typesafe_engine, "autonomous_enabled", False)),
+                "pending_approvals": self._get_approval_queue().list_pending(),
+                "hybrid_control": self.get_hybrid_control_config(),
+                "distribution_radar": dict(getattr(self, "latest_distribution_reports", {})),
             }
 
     def _calc_recommendation(self, balance: float, price: float, atr_pct: float,
@@ -5338,11 +7319,17 @@ class Trader:
         """获取完整 v3.0 选币雷达扫描结果（含大盘定调与 5 维评分明细）。"""
         if not hasattr(self, "market_selector") or self.market_selector is None:
             self.market_selector = MarketSelector(getattr(self, "cfg", {}))
+        if force and getattr(self.client, "is_rate_limited", None) and self.client.is_rate_limited():
+            probe_fn = getattr(self.client, "probe_rate_limit_recovery", None)
+            if callable(probe_fn):
+                await probe_fn(force=True)
         now = time.time()
         cache_key = f"{limit}:{tier}:{only_ready}"
         cache = getattr(self, "_radar_cache", None)
-        if not force and cache and cache.get("key") == cache_key and now - cache["ts"] < 60:
-            return cache["data"]
+        if not force and cache and cache.get("key") == cache_key:
+            ttl = 8 if cache["data"].get("error") else 60
+            if now - cache["ts"] < ttl:
+                return cache["data"]
         data = await self.market_selector.scan_market(
             self,
             limit=limit,
@@ -5546,6 +7533,7 @@ class Trader:
         # 3. 实盘持仓币种
         if source == "positions":
             try:
+                await self._sync_pending_limit_protections()
                 positions = await self.client.get_positions()
                 active_pos = [p for p in positions if float(p.get("positionAmt", 0)) != 0]
                 if not active_pos:

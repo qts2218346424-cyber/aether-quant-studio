@@ -1,10 +1,26 @@
 """新闻爬取模块 - 多源聚合 + 关键词情绪打分"""
 import asyncio
+import html
 import re
 import time
-from datetime import datetime
+import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
 
 import aiohttp
+
+
+def article_url(value: str) -> str:
+    """只保留可展示的网页链接，供快讯、邮件和工作台共用。"""
+    value = str(value or "").strip()
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme in ("https", "http") and parts.hostname and not parts.username
+                and not re.search(r"""[\s<>"'\\\x00-\x1f]""", value)):
+            return value
+    except ValueError:
+        pass
+    return ""
+
 
 # 情绪关键词库
 BULLISH_WORDS = [
@@ -52,9 +68,13 @@ class NewsFetcher:
         self.proxy = proxy or None
         self.cache: dict[str, list] = {}   # source -> [news items]
         self.all_news: list[dict] = []
+        self.brief_news: list[dict] = []
         self.last_fetch = 0
         self.cache_ttl = 300  # 5分钟缓存
         self._session = None
+        self._lock = asyncio.Lock()
+        self.source_status: dict[str, str] = {}
+        self._source_ts: dict[str, float] = {}
 
     async def _get_session(self):
         if self._session is None or self._session.closed:
@@ -82,7 +102,7 @@ class NewsFetcher:
             import json
             data = json.loads(text)
             items = []
-            articles = data.get("data", {}).get("catalogs", [{}])[0].get("articles", [])
+            articles = (data.get("data", {}).get("catalogs") or [{}])[0].get("articles", [])
             if not articles:
                 articles = data.get("data", {}).get("articles", [])
             for a in articles[:15]:
@@ -92,7 +112,7 @@ class NewsFetcher:
                     "title": title,
                     "time": a.get("releaseDate", ""),
                     "sentiment": score_sentiment(title),
-                    "url": f"https://www.binance.com/en/support/announcement/{a.get('code','')}",
+                    "url": article_url(f"https://www.binance.com/en/support/announcement/{a.get('code','')}"),
                 })
             return items
         except Exception as e:
@@ -135,57 +155,81 @@ class NewsFetcher:
             print(f"[News] TheBlock失败: {e}")
             return []
 
+    async def fetch_panews_rss(self) -> list:
+        text, status = await self._get("https://www.panewslab.com/rss.xml?lang=zh&featured=true",
+                                       headers={"User-Agent": "Mozilla/5.0"})
+        return self._parse_rss(text, "PANews") if status == 200 else []
+
     def _parse_rss(self, xml_text: str, source: str) -> list:
+        # 按 item 配对，避免频道标题、缺少 pubDate 或 CDATA 导致新闻与链接错位。
+        if "<!DOCTYPE" in xml_text.upper():
+            return []
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            return []
         items = []
-        # 简单正则解析RSS,避免引入额外依赖
-        titles = re.findall(r"<title><!\[CDATA\[(.*?)\]\]></title>|<title>(.*?)</title>", xml_text)
-        links = re.findall(r"<link>(.*?)</link>", xml_text)
-        pubs = re.findall(r"<pubDate>(.*?)</pubDate>", xml_text)
-        for i, t in enumerate(titles[:12]):
-            title = t[0] or t[1]
-            if not title or title.strip().lower() in ("rss", source.lower()):
+        for item in root.iterfind(".//{*}item"):
+            title = " ".join(html.unescape(item.findtext("{*}title", "")).split())[:300]
+            if not title:
                 continue
             items.append({
                 "source": source,
-                "title": title.strip(),
-                "time": pubs[i-1] if i-1 < len(pubs) else "",
+                "title": title,
+                "time": item.findtext("{*}pubDate", "").strip(),
                 "sentiment": score_sentiment(title),
-                "url": links[i] if i < len(links) else "",
+                "url": article_url(item.findtext("{*}link", "")),
             })
-        return items[:10]
+            if len(items) == 10:
+                break
+        return items
 
     # ===== 聚合 =====
     async def fetch_all(self, force: bool = False) -> list:
+        async with self._lock:
+            return await self._fetch_all(force)
+
+    async def _fetch_all(self, force: bool) -> list:
         now = time.time()
-        if not force and self.all_news and (now - self.last_fetch) < self.cache_ttl:
+        if not force and self.last_fetch and (now - self.last_fetch) < self.cache_ttl:
             return self.all_news
 
-        # 并发抓取所有源
-        results = await asyncio.gather(
-            self.fetch_binance_announcements(),
-            self.fetch_coindesk_rss(),
-            self.fetch_cointelegraph_rss(),
-            self.fetch_theblock_rss(),
-            return_exceptions=True,
-        )
+        sources = {
+            "币安公告": self.fetch_binance_announcements,
+            "CoinDesk": self.fetch_coindesk_rss,
+            "CoinTelegraph": self.fetch_cointelegraph_rss,
+            "TheBlock": self.fetch_theblock_rss,
+            "PANews": self.fetch_panews_rss,
+        }
+        results = await asyncio.gather(*(fn() for fn in sources.values()), return_exceptions=True)
 
         all_items = []
-        for r in results:
-            if isinstance(r, list):
-                all_items.extend(r)
+        for name, rows in zip(sources, results):
+            if isinstance(rows, list) and rows:
+                self.cache[name] = rows
+                self._source_ts[name] = now
+                self.source_status[name] = "ok"
+            elif now - self._source_ts.get(name, 0) <= 3600 and name in self.cache:
+                self.source_status[name] = "cached"
+            else:
+                self.source_status[name] = "unavailable"
+                self.cache.pop(name, None)
+            all_items.extend({**row, "cached": self.source_status[name] == "cached"}
+                             for row in self.cache.get(name, []))
 
         # 按情绪绝对值+时间排序,去重
         seen = set()
         unique = []
-        for item in all_items:
-            key = item["title"][:50]
+        for item in sorted(all_items, key=lambda x: x["cached"]):
+            key = item["title"].strip().casefold()
             if key not in seen:
                 seen.add(key)
                 unique.append(item)
 
-        # 强情绪新闻优先
-        unique.sort(key=lambda x: -abs(x["sentiment"]))
-        self.all_news = unique[:30]
+        # 简报按发布时间重排完整集合；交易侧仍只消费本轮新取到的新闻。
+        self.brief_news = unique
+        fresh = [item for item in unique if not item["cached"] and item["source"] != "PANews"]
+        self.all_news = sorted(fresh, key=lambda x: -abs(x["sentiment"]))[:30]
         self.last_fetch = now
         return self.all_news
 

@@ -1,0 +1,21 @@
+[Unit]
+Description=Aether market brief and hourly close alerts
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=aether
+WorkingDirectory=/opt/aether
+EnvironmentFile=/etc/aether-brief.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/aether/.venv/bin/python -m scripts.market_brief --serve
+Restart=on-failure
+RestartSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
