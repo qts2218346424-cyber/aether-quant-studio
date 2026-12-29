@@ -1,9 +1,12 @@
 """交易执行模块 v2 - 适配多因子策略引擎"""
 import asyncio
 import uuid
+from functools import wraps
 import copy
 import json
 import math
+import os
+import tempfile
 import sys
 import time
 
@@ -265,6 +268,32 @@ window.addEventListener('resize', () => {
 """
 
 
+def _exclusive_execution(*, entry, boolean=False):
+    """Reject overlapping intents; never silently queue stale trade decisions."""
+    def decorate(fn):
+        @wraps(fn)
+        async def invoke(self, symbol, *args, **kwargs):
+            key = str(symbol or "").strip().replace("/", "").upper()
+            busy = vars(self).setdefault("_execution_symbols", set())
+            if key in busy or (entry and getattr(self, "_entry_in_flight", False)):
+                return False if boolean else {"ok": False, "error": "Conflicting order intent is already in flight"}
+            if entry and getattr(self, "trading_mode", "") == "READONLY":
+                return False if boolean else {"ok": False, "error": "READONLY blocks new orders"}
+            busy.add(key)
+            if entry:
+                self._entry_in_flight = True
+            try:
+                return await fn(self, symbol, *args, **kwargs)
+            finally:
+                if getattr(self, '_position_state_ready', False):
+                    self._persist_position_state()
+                busy.discard(key)
+                if entry:
+                    self._entry_in_flight = False
+        return invoke
+    return decorate
+
+
 class Trader:
     def __init__(self):
         self.cfg = load_config()
@@ -387,6 +416,7 @@ class Trader:
         if len(self.execution_events) > 100:
             del self.execution_events[:-100]
 
+    @_exclusive_execution(entry=True)
     async def manual_limit_open(self, symbol: str, side: str,
                                 quantity: float, price: float) -> dict:
         """从图表票据提交一笔明确确认的GTC限价开仓单。"""
@@ -411,31 +441,30 @@ class Trader:
             raise ValueError("系统当前处于只读模式(READONLY)，已物理锁定下单功能")
 
         # 执行层统一硬风控强制校验（支持轻量级无状态单测客户端平滑回退）
-        if getattr(self, "risk", None) is not None and hasattr(self.client, "get_account"):
-            account = await self.client.get_account()
-            balance = float(account.get("totalWalletBalance", 0))
-            open_positions = await self.client.get_positions()
-            passed, _, gate_reason, gate_details = self.risk.check_execution_risk_gate(
-                symbol=normalized_symbol,
-                side="LONG" if normalized_side == "BUY" else "SHORT",
-                price=normalized_price,
-                quantity=normalized_quantity,
-                requested_leverage=getattr(self, "leverage", 1),
-                balance=balance,
-                open_positions=open_positions,
-                data_last_updated_ts=getattr(self, "last_market_data_ts", None),
-                is_force=True,
+        account = await self.client.get_account()
+        balance = float(account.get("totalWalletBalance", 0))
+        open_positions = await self.client.get_positions()
+        passed, _, gate_reason, gate_details = self.risk.check_execution_risk_gate(
+            symbol=normalized_symbol,
+            side="LONG" if normalized_side == "BUY" else "SHORT",
+            price=normalized_price,
+            quantity=normalized_quantity,
+            requested_leverage=getattr(self, "leverage", 1),
+            balance=balance,
+            open_positions=open_positions,
+            data_last_updated_ts=getattr(self, "last_market_data_ts", None),
+            is_force=True,
+        )
+        if not passed:
+            self._record_execution_event(
+                "manual_limit_open", "blocked_by_hard_risk_gate", normalized_symbol, normalized_side,
+                reason="hard_risk_gate", gate_reason=gate_reason,
             )
-            if not passed:
-                self._record_execution_event(
-                    "manual_limit_open", "blocked_by_hard_risk_gate", normalized_symbol, normalized_side,
-                    reason="hard_risk_gate", gate_reason=gate_reason,
-                )
-                raise ValueError(f"执行层硬风控拦截: {gate_reason}")
+            raise ValueError(f"执行层硬风控拦截: {gate_reason}")
 
         direction = "LONG" if normalized_side == "BUY" else "SHORT"
         position_side = await self.client._position_side(direction)
-        client_order_id = f"web-{normalized_symbol[:8]}-{int(time.time() * 1000) % 1000000}"
+        client_order_id = f"web-{uuid.uuid4().hex}"
         order = await self.client.place_limit_order(
             normalized_symbol,
             normalized_side,
@@ -1070,12 +1099,15 @@ class Trader:
                         "leverage": p["leverage"],
                         "liquidation_price": float(p.get("liquidationPrice", 0)),
                     })
+            self._position_snapshot_valid = True
             self.position_symbols = [p["symbol"] for p in open_pos]
             self.positions_cache = {p["symbol"]: p for p in open_pos}
             return open_pos
         except Exception as e:
             print(f"[Trader] 拉取持仓失败: {e}")
-            return []
+            self._position_snapshot_valid = False
+            self.risk.trip_circuit_breaker("Exchange position snapshot unavailable")
+            return list(self.positions_cache.values())
 
     def _seed_daily_risk_from_journal(self):
         """Restore bot-only day PnL so the daily loss gate survives service restarts."""
@@ -1113,7 +1145,9 @@ class Trader:
         # 启动时检测持仓, 纳入监控列表
         open_pos = await self._refresh_positions()
         # 长线赛道是内存态, 必须从落盘恢复
-        self._restore_long_track(open_pos)
+        if self._position_snapshot_valid:
+            self._restore_long_track(open_pos)
+            await self._restore_position_state(open_pos)
         self._seed_daily_risk_from_journal()
         try:
             sync_result = await self.sync_trade_journal(force=True)
@@ -1849,6 +1883,7 @@ class Trader:
                 managed += 1
         return managed
 
+    @_exclusive_execution(entry=True, boolean=True)
     async def _maybe_pyramid(self, symbol: str, side: str, qty: float,
                              entry_price: float, current_price: float, atr: float,
                              pos: dict) -> bool:
@@ -1896,6 +1931,12 @@ class Trader:
             add_qty = await self.client.normalize_quantity(symbol, add_qty_raw)
             if add_qty <= 0:
                 return False
+            allowed, effective_leverage, _, _ = self.risk.check_execution_risk_gate(
+                symbol, side, current_price, add_qty, lev, balance, open_positions,
+                data_last_updated_ts=self.last_market_data_ts,
+            )
+            if not allowed or effective_leverage != lev:
+                return False
             if side == "LONG":
                 order = await self.client.market_open_long(symbol, add_qty)
             else:
@@ -1925,6 +1966,7 @@ class Trader:
             print(f"[加仓] {symbol} 失败: {e}")
             return False
 
+    @_exclusive_execution(entry=True, boolean=True)
     async def _exec_pullback_add(self, symbol: str, side: str, entry_price: float,
                                  current_price: float, atr: float, pos: dict,
                                  ap: dict) -> bool:
@@ -1957,6 +1999,12 @@ class Trader:
                 return False
             add_qty = await self.client.normalize_quantity(symbol, add_qty_raw)
             if add_qty <= 0:
+                return False
+            allowed, effective_leverage, _, _ = self.risk.check_execution_risk_gate(
+                symbol, side, current_price, add_qty, lev, balance, open_positions,
+                data_last_updated_ts=self.last_market_data_ts,
+            )
+            if not allowed or effective_leverage != lev:
                 return False
             if side == "LONG":
                 order = await self.client.market_open_long(symbol, add_qty)
@@ -2426,6 +2474,7 @@ class Trader:
         else:
             self._streak_losses = 0
 
+    @_exclusive_execution(entry=False)
     async def _close_pos(self, symbol: str, side: str, qty: float, reason: str,
                          entry_price: float | None = None,
                          exit_price: float | None = None) -> dict:
@@ -2840,6 +2889,92 @@ class Trader:
         return True
 
     @staticmethod
+    def _position_state_file() -> Path:
+        return Path(__file__).resolve().parents[2] / "data" / "position_management.json"
+
+    def _persist_position_state(self):
+        target = self._position_state_file()
+        tmp_path = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "tp": self.tp_state,
+                "grid": self.grid_state,
+                "order_intents": getattr(getattr(self, "client", None), "_unresolved_order_intents", {}),
+            }
+            serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True)
+            if serialized == getattr(self, "_saved_position_state", None):
+                return True
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                             delete=False) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+            self._saved_position_state = serialized
+            return True
+        except (OSError, ValueError, TypeError):
+            self.risk.trip_circuit_breaker("Position management state could not be persisted")
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    async def _restore_position_state(self, live_positions):
+        """Restore only states that still match visible exchange inventory."""
+        target = self._position_state_file()
+        active = {(row["symbol"], row["side"]): row for row in live_positions}
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {
+                "version": 1, "tp": {}, "grid": {},
+            }
+            if payload["version"] != 1 or not all(isinstance(payload[k], dict) for k in ("tp", "grid")):
+                raise ValueError("Unexpected management snapshot format")
+            intents = payload.get("order_intents", {})
+            if not isinstance(intents, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in intents.items()):
+                raise ValueError("Unexpected order intent snapshot format")
+            if intents:
+                self.client._unresolved_order_intents = dict(intents)
+                self.risk.trip_circuit_breaker("Persisted order intents require reconciliation")
+            restored_tp = {}
+            restored_grid = {}
+            for symbol, saved in payload["tp"].items():
+                side = saved["side"]
+                position = active.get((symbol, side))
+                if position is None:
+                    continue
+                old_entry = float(saved.get("entry_price") or 0)
+                actual_entry = float(position["entry_price"])
+                if old_entry > 0 and math.isclose(old_entry, actual_entry, rel_tol=0.001):
+                    restored_tp[symbol] = saved
+                else:
+                    self.risk.trip_circuit_breaker(f"Position ownership requires review: {symbol}")
+            for symbol, saved in payload["grid"].items():
+                rows = await self.client.get_open_orders(symbol)
+                open_ids = {str(row["orderId"]) for row in rows}
+                expected = {str(rung[f"{side}_id"]) for rung in saved["rungs"]
+                            for side in ("buy", "sell")
+                            if rung[f"{side}_phase"] in ("entry", "exit")}
+                if expected and expected <= open_ids:
+                    restored_grid[symbol] = saved
+                elif expected or any(key[0] == symbol for key in active):
+                    self.risk.trip_circuit_breaker(f"Grid order ownership requires review: {symbol}")
+            self.tp_state.update(restored_tp)
+            self.grid_state.update(restored_grid)
+            if any(symbol not in self.tp_state and symbol not in self.grid_state for symbol, _ in active):
+                self.risk.trip_circuit_breaker("Unmanaged position detected during startup")
+            self._position_state_ready = not self.risk.circuit_breaker_active
+            if self._position_state_ready and hasattr(self, "client") and hasattr(self, "_persist_position_state"):
+                self.client._checkpoint_order_intents = self._persist_position_state
+        except Exception:
+            self.risk.trip_circuit_breaker("Unreadable position management snapshot")
+
+    @staticmethod
     def _long_track_file() -> Path:
         return Path(__file__).resolve().parents[2] / "data" / "long_track.json"
 
@@ -3073,6 +3208,8 @@ class Trader:
                 gcfg = self._grid_cfg()
                 if self.auto_trade and gcfg.get("enabled", True):
                     await self._grid_manage()
+                    if getattr(self, "_position_state_ready", False):
+                        self._persist_position_state()
                     tick += 1
                     if tick % 30 == 0 and len(self.grid_state) < int(gcfg.get("max_grids", 1)):
                         await self._grid_scan_and_start()
@@ -3153,7 +3290,10 @@ class Trader:
             except Exception as e:
                 print(f"[网格] {sym} 评估失败: {e}")
 
+    @_exclusive_execution(entry=True)
     async def _start_grid(self, symbol: str, center: float, atr: float, gcfg: dict):
+        if symbol in self.grid_state:
+            return
         rungs = int(gcfg.get("rungs_per_side", 2))
         spacing = max(atr * float(gcfg.get("spacing_atr", 1.2)), center * 0.0015)
         # 资金校验: 网格总保证金不得超过可用余额的指定比例(仓位控制)
@@ -3178,11 +3318,19 @@ class Trader:
                   f"(需{required_margin:.2f}U/可用{available:.2f}U), 等余额增长后再开")
             return
         try:
+            positions = await self.client.get_positions()
+            allowed, lev, reason, _ = self.risk.check_execution_risk_gate(
+                symbol, "LONG", center, (2 * rungs * rung_notional) / center, lev,
+                float(account["totalWalletBalance"]), positions,
+                data_last_updated_ts=self.last_market_data_ts,
+            )
+            if not allowed or (2 * rungs * rung_notional) / lev > available * float(gcfg.get("max_margin_ratio", 0.8)):
+                return
             await self._prepare_new_position(symbol, lev)
         except Exception as e:
             print(f"[网格] {symbol} 初始化失败: {e}")
             return
-        tag = int(time.time() * 1000) % 100000000
+        tag = uuid.uuid4().hex[:16]
         state = {"symbol": symbol, "center": center, "spacing": spacing, "atr": atr,
                  "lev": lev, "started": time.time(), "round_trips": 0,
                  "grid_pnl": 0.0, "winding_down": False, "rungs": []}
@@ -3219,137 +3367,171 @@ class Trader:
     async def _grid_manage(self):
         """2秒级监控: 入场单成交→对面挂止盈单; 止盈成交→一格差价落袋并重新挂入场单"""
         for symbol, st in list(self.grid_state.items()):
-            try:
-                open_orders = await self.client.get_open_orders(symbol)
-            except Exception:
-                continue
-            # 网格腿的止盈单是 reduce-only 语义: 双向模式下若对应方向持仓为 0,
-            # 交易所必然拒绝(-2022)。每轮拉一次真实持仓, 无持仓的腿直接收尾。
-            try:
-                pos_map = {}
-                for p in await self.client.get_positions():
-                    if p["symbol"] == symbol and float(p["positionAmt"]) != 0:
-                        pos_map[str(p.get("positionSide", ""))] = float(p["positionAmt"])
-                st["has_long_pos"] = bool(pos_map.get("LONG"))
-                st["has_short_pos"] = bool(pos_map.get("SHORT"))
-            except Exception:
-                st["has_long_pos"] = True
-                st["has_short_pos"] = True
-            open_ids = {str(o.get("orderId")) for o in open_orders or []}
-            price = 0.0
-            try:
-                tk = await self.client.get_ticker(symbol)
-                price = float(tk.get("lastPrice") or 0)
-            except Exception:
-                pass
-            # 突破保护: 价格冲出网格边界 → 撤掉所有入场单, 只留止盈单收尾
-            if price > 0 and not st["winding_down"]:
-                bound = max(st["atr"] * float(self._grid_cfg().get("breakout_atr", 3.0)),
-                            st["spacing"] * (len(st["rungs"]) + 1))
-                if abs(price - st["center"]) > bound:
-                    st["winding_down"] = True
-                    for rung in st["rungs"]:
-                        try:
-                            if rung["buy_phase"] == "entry":
-                                await self.client.cancel_order(symbol, order_id=rung["buy_id"])
-                                rung["buy_phase"] = "cancelled"
-                            if rung["sell_phase"] == "entry":
-                                await self.client.cancel_order(symbol, order_id=rung["sell_id"])
-                                rung["sell_phase"] = "cancelled"
-                        except Exception:
-                            pass
-                    print(f"[网格] {symbol} 价格突破边界({price}), 撤入场单收尾")
-            for rung in st["rungs"]:
-                # ---- 多头腿: 低位买入 → 高一格卖出 ----
-                if rung["buy_phase"] == "entry" and rung["buy_id"] not in open_ids:
-                    if st["winding_down"]:
-                        rung["buy_phase"] = "cancelled"
-                    else:
-                        # 止盈单=reduce-only语义: 双向模式无多头持仓时交易所必拒(-2022)。
-                        # 入场单消失但持仓为零(被外部平掉/撤单)时标记 done 收尾, 不无限重试。
-                        if not st["has_long_pos"]:
-                            rung["buy_phase"] = "done"
-                            print(f"[网格] {symbol} 多头无持仓, 止盈腿放弃(收尾)")
-                            continue
-                        exit_price = rung["buy_price"] + st["spacing"]
-                        cid = f"gridbot-{symbol[:6]}-XB{rung['i']}-{int(time.time() * 1000) % 100000000}"
-                        try:
-                            o = await self.client.place_limit_order(
-                                symbol, "SELL", "LONG", rung["long_qty"], exit_price, cid)
-                            rung["buy_id"] = str(o.get("orderId"))
-                            rung["buy_phase"] = "exit"
-                        except Exception as e:
-                            # 止盈挂单失败(-2022等)不能无限重试: 已触发的
-                            # 入场腿不再产生新动作, 直接标记 done 收尾
-                            print(f"[网格] {symbol} 多头止盈挂单失败: {e} (收尾)")
-                            rung["buy_phase"] = "done"
-                elif rung["buy_phase"] == "exit" and rung["buy_id"] not in open_ids:
-                    st["round_trips"] += 1
-                    st["grid_pnl"] += st["spacing"] * rung["long_qty"]
-                    print(f"[网格] {symbol} 多头一格落袋 +{st['spacing'] * rung['long_qty']:.4f}U "
-                          f"(累计{st['grid_pnl']:.4f}U/{st['round_trips']}回合)")
-                    if st["winding_down"]:
-                        rung["buy_phase"] = "done"
-                    else:
-                        cid = f"gridbot-{symbol[:6]}-B{rung['i']}-{int(time.time() * 1000) % 100000000}"
-                        try:
-                            o = await self.client.place_limit_order(
-                                symbol, "BUY", "LONG", rung["long_qty"], rung["buy_price"], cid)
-                            rung["buy_id"] = str(o.get("orderId"))
-                            rung["buy_phase"] = "entry"
-                        except Exception as e:
-                            print(f"[网格] {symbol} 多头重挂失败: {e}")
-                            rung["buy_phase"] = "done"
-                # ---- 空头腿: 高位卖出 → 低一格买回 ----
-                if rung["sell_phase"] == "entry" and rung["sell_id"] not in open_ids:
-                    if st["winding_down"]:
-                        rung["sell_phase"] = "cancelled"
-                    else:
-                        if not st["has_short_pos"]:
-                            rung["sell_phase"] = "done"
-                            print(f"[网格] {symbol} 空头无持仓, 止盈腿放弃(收尾)")
-                            continue
-                        exit_price = rung["sell_price"] - st["spacing"]
-                        cid = f"gridbot-{symbol[:6]}-XS{rung['i']}-{int(time.time() * 1000) % 100000000}"
-                        try:
-                            o = await self.client.place_limit_order(
-                                symbol, "BUY", "SHORT", rung["short_qty"], exit_price, cid)
-                            rung["sell_id"] = str(o.get("orderId"))
-                            rung["sell_phase"] = "exit"
-                        except Exception as e:
-                            # 止盈挂单失败(-2022等)不能无限重试: 已触发的
-                            # 入场腿不再产生新动作, 直接标记 done 收尾
-                            print(f"[网格] {symbol} 空头止盈挂单失败: {e} (收尾)")
-                            rung["sell_phase"] = "done"
-                elif rung["sell_phase"] == "exit" and rung["sell_id"] not in open_ids:
-                    st["round_trips"] += 1
-                    st["grid_pnl"] += st["spacing"] * rung["short_qty"]
-                    print(f"[网格] {symbol} 空头一格落袋 +{st['spacing'] * rung['short_qty']:.4f}U "
-                          f"(累计{st['grid_pnl']:.4f}U/{st['round_trips']}回合)")
-                    if st["winding_down"]:
-                        rung["sell_phase"] = "done"
-                    else:
-                        cid = f"gridbot-{symbol[:6]}-S{rung['i']}-{int(time.time() * 1000) % 100000000}"
-                        try:
-                            o = await self.client.place_limit_order(
-                                symbol, "SELL", "SHORT", rung["short_qty"], rung["sell_price"], cid)
-                            rung["sell_id"] = str(o.get("orderId"))
-                            rung["sell_phase"] = "entry"
-                        except Exception as e:
-                            print(f"[网格] {symbol} 空头重挂失败: {e}")
-                            rung["sell_phase"] = "done"
-            # 收尾完成: 所有腿结束且无挂单 → 移除网格状态
-            # (不限于 winding_down: 止盈腿因无持仓被放弃后, 网格不再产生新动作, 直接收尾)
-            phases = [rung["buy_phase"] for rung in st["rungs"]] + \
-                     [rung["sell_phase"] for rung in st["rungs"]]
-            if all(p in ("cancelled", "done") for p in phases) and not open_ids:
-                if st["winding_down"] or any(p == "done" for p in phases):
-                    self._record_execution_event(
-                        "GRID", "success", symbol, "NEUTRAL",
-                        f"网格收尾: {st['round_trips']}回合 毛利润{st['grid_pnl']:.4f}U")
-                    self.grid_state.pop(symbol, None)
-                    print(f"[网格] {symbol} 收尾完成 {st['round_trips']}回合/{st['grid_pnl']:.4f}U")
+            await self._grid_manage_symbol(symbol, st)
 
+    @_exclusive_execution(entry=False)
+    async def _grid_manage_symbol(self, symbol, st):
+        try:
+            open_orders = await self.client.get_open_orders(symbol)
+        except Exception:
+            return
+        # 网格腿的止盈单是 reduce-only 语义: 双向模式下若对应方向持仓为 0,
+        # 交易所必然拒绝(-2022)。每轮拉一次真实持仓, 无持仓的腿直接收尾。
+        try:
+            pos_map = {}
+            for p in await self.client.get_positions():
+                if p["symbol"] == symbol and float(p["positionAmt"]) != 0:
+                    pos_map[str(p.get("positionSide", ""))] = float(p["positionAmt"])
+            st["has_long_pos"] = bool(pos_map.get("LONG"))
+            st["has_short_pos"] = bool(pos_map.get("SHORT"))
+        except Exception:
+            return
+        open_ids = {str(o.get("orderId")) for o in open_orders or []}
+        price = 0.0
+        try:
+            tk = await self.client.get_ticker(symbol)
+            price = float(tk.get("lastPrice") or 0)
+        except Exception:
+            pass
+        # 突破保护: 价格冲出网格边界 → 撤掉所有入场单, 只留止盈单收尾
+        if price > 0 and not st["winding_down"]:
+            bound = max(st["atr"] * float(self._grid_cfg().get("breakout_atr", 3.0)),
+                        st["spacing"] * (len(st["rungs"]) + 1))
+            if abs(price - st["center"]) > bound:
+                st["winding_down"] = True
+                for rung in st["rungs"]:
+                    try:
+                        if rung["buy_phase"] == "entry":
+                            await self.client.cancel_order(symbol, order_id=rung["buy_id"])
+                            rung["buy_phase"] = "cancelled"
+                        if rung["sell_phase"] == "entry":
+                            await self.client.cancel_order(symbol, order_id=rung["sell_id"])
+                            rung["sell_phase"] = "cancelled"
+                    except Exception:
+                        pass
+                print(f"[网格] {symbol} 价格突破边界({price}), 撤入场单收尾")
+        for rung in st["rungs"]:
+            # ---- 多头腿: 低位买入 → 高一格卖出 ----
+            if rung["buy_phase"] == "entry" and rung["buy_id"] not in open_ids:
+                if st["winding_down"]:
+                    rung["buy_phase"] = "cancelled"
+                else:
+                    # 止盈单=reduce-only语义: 双向模式无多头持仓时交易所必拒(-2022)。
+                    # 入场单消失但持仓为零(被外部平掉/撤单)时标记 done 收尾, 不无限重试。
+                    if not st["has_long_pos"]:
+                        rung["buy_phase"] = "done"
+                        print(f"[网格] {symbol} 多头无持仓, 止盈腿放弃(收尾)")
+                        continue
+                    exit_price = rung["buy_price"] + st["spacing"]
+                    cid = f"gridbot-{symbol[:6]}-XB{rung['i']}-{int(time.time() * 1000) % 100000000}"
+                    try:
+                        o = await self.client.place_limit_order(
+                            symbol, "SELL", "LONG", rung["long_qty"], exit_price, cid)
+                        rung["buy_id"] = str(o.get("orderId"))
+                        rung["buy_phase"] = "exit"
+                    except Exception as e:
+                        # 止盈挂单失败(-2022等)不能无限重试: 已触发的
+                        # 入场腿不再产生新动作, 直接标记 done 收尾
+                        print(f"[网格] {symbol} 多头止盈挂单失败: {e} (收尾)")
+                        rung["buy_phase"] = "done"
+            elif rung["buy_phase"] == "exit" and rung["buy_id"] not in open_ids:
+                confirmed = await self.client.get_order(symbol, order_id=rung["buy_id"])
+                if confirmed.get("status") != "FILLED":
+                    st["winding_down"] = True
+                    self.risk.trip_circuit_breaker(f"Grid exit not confirmed: {symbol}")
+                    continue
+                st["round_trips"] += 1
+                st["grid_pnl"] += st["spacing"] * rung["long_qty"]
+                print(f"[网格] {symbol} 多头一格落袋 +{st['spacing'] * rung['long_qty']:.4f}U "
+                      f"(累计{st['grid_pnl']:.4f}U/{st['round_trips']}回合)")
+                if st["winding_down"]:
+                    rung["buy_phase"] = "done"
+                else:
+                    cid = f"gridbot-{symbol[:6]}-B{rung['i']}-{int(time.time() * 1000) % 100000000}"
+                    try:
+                        account = await self.client.get_account()
+                        positions = await self.client.get_positions()
+                        allowed, eff_lev, _, _ = self.risk.check_execution_risk_gate(
+                            symbol, "LONG", rung["buy_price"], rung["long_qty"], st["lev"],
+                            float(account["totalWalletBalance"]), positions,
+                            data_last_updated_ts=self.last_market_data_ts,
+                        )
+                        if not allowed or eff_lev != st["lev"]:
+                            rung["buy_phase"] = "done"
+                            continue
+                        o = await self.client.place_limit_order(
+                            symbol, "BUY", "LONG", rung["long_qty"], rung["buy_price"], cid)
+                        rung["buy_id"] = str(o.get("orderId"))
+                        rung["buy_phase"] = "entry"
+                    except Exception as e:
+                        print(f"[网格] {symbol} 多头重挂失败: {e}")
+                        rung["buy_phase"] = "done"
+            # ---- 空头腿: 高位卖出 → 低一格买回 ----
+            if rung["sell_phase"] == "entry" and rung["sell_id"] not in open_ids:
+                if st["winding_down"]:
+                    rung["sell_phase"] = "cancelled"
+                else:
+                    if not st["has_short_pos"]:
+                        rung["sell_phase"] = "done"
+                        print(f"[网格] {symbol} 空头无持仓, 止盈腿放弃(收尾)")
+                        continue
+                    exit_price = rung["sell_price"] - st["spacing"]
+                    cid = f"gridbot-{symbol[:6]}-XS{rung['i']}-{int(time.time() * 1000) % 100000000}"
+                    try:
+                        o = await self.client.place_limit_order(
+                            symbol, "BUY", "SHORT", rung["short_qty"], exit_price, cid)
+                        rung["sell_id"] = str(o.get("orderId"))
+                        rung["sell_phase"] = "exit"
+                    except Exception as e:
+                        # 止盈挂单失败(-2022等)不能无限重试: 已触发的
+                        # 入场腿不再产生新动作, 直接标记 done 收尾
+                        print(f"[网格] {symbol} 空头止盈挂单失败: {e} (收尾)")
+                        rung["sell_phase"] = "done"
+            elif rung["sell_phase"] == "exit" and rung["sell_id"] not in open_ids:
+                confirmed = await self.client.get_order(symbol, order_id=rung["sell_id"])
+                if confirmed.get("status") != "FILLED":
+                    st["winding_down"] = True
+                    self.risk.trip_circuit_breaker(f"Grid exit not confirmed: {symbol}")
+                    continue
+                st["round_trips"] += 1
+                st["grid_pnl"] += st["spacing"] * rung["short_qty"]
+                print(f"[网格] {symbol} 空头一格落袋 +{st['spacing'] * rung['short_qty']:.4f}U "
+                      f"(累计{st['grid_pnl']:.4f}U/{st['round_trips']}回合)")
+                if st["winding_down"]:
+                    rung["sell_phase"] = "done"
+                else:
+                    cid = f"gridbot-{symbol[:6]}-S{rung['i']}-{int(time.time() * 1000) % 100000000}"
+                    try:
+                        account = await self.client.get_account()
+                        positions = await self.client.get_positions()
+                        allowed, eff_lev, _, _ = self.risk.check_execution_risk_gate(
+                            symbol, "SHORT", rung["sell_price"], rung["short_qty"], st["lev"],
+                            float(account["totalWalletBalance"]), positions,
+                            data_last_updated_ts=self.last_market_data_ts,
+                        )
+                        if not allowed or eff_lev != st["lev"]:
+                            rung["sell_phase"] = "done"
+                            continue
+                        o = await self.client.place_limit_order(
+                            symbol, "SELL", "SHORT", rung["short_qty"], rung["sell_price"], cid)
+                        rung["sell_id"] = str(o.get("orderId"))
+                        rung["sell_phase"] = "entry"
+                    except Exception as e:
+                        print(f"[网格] {symbol} 空头重挂失败: {e}")
+                        rung["sell_phase"] = "done"
+        # 收尾完成: 所有腿结束且无挂单 → 移除网格状态
+        # (不限于 winding_down: 止盈腿因无持仓被放弃后, 网格不再产生新动作, 直接收尾)
+        phases = [rung["buy_phase"] for rung in st["rungs"]] + \
+                 [rung["sell_phase"] for rung in st["rungs"]]
+        if all(p in ("cancelled", "done") for p in phases) and not open_ids:
+            if st["winding_down"] or any(p == "done" for p in phases):
+                self._record_execution_event(
+                    "GRID", "success", symbol, "NEUTRAL",
+                    f"网格收尾: {st['round_trips']}回合 毛利润{st['grid_pnl']:.4f}U")
+                self.grid_state.pop(symbol, None)
+                print(f"[网格] {symbol} 收尾完成 {st['round_trips']}回合/{st['grid_pnl']:.4f}U")
+
+    @_exclusive_execution(entry=True)
     async def _execute_signal(self, symbol: str, signal: int, price: float,
                               mode: str = "conservative", candidate_context: dict = None,
                               force: bool = False):
@@ -3866,6 +4048,7 @@ class Trader:
                 "score", self.latest_result.get(symbol, {}).get("score", 0)
             ) or 0)
             self.tp_state[symbol] = {
+                "entry_price": fill_price,
                 "side": side_en, "orig_qty": actual_qty,
                 "tp1": False, "tp2": False, "tp3": False,
                 "mode": mode, "entry_time": time.time(),
@@ -4575,6 +4758,7 @@ class Trader:
         lines += ["", "---", f"*由量化交易机器人自动生成 · {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}*"]
         return "\n".join(lines)
 
+    @_exclusive_execution(entry=True)
     async def manual_order(self, symbol: str, side: str, qty: float):
         """Place a user-requested market order and retain its exchange fill result."""
         side = str(side).strip().upper()
@@ -4642,6 +4826,7 @@ class Trader:
                         **execution}
             fill_price = execution["avg_price"] if execution["avg_price"] > 0 else ref_price
             self.tp_state[symbol] = {
+                "entry_price": fill_price,
                 "side": side_en, "orig_qty": execution["executed_qty"],
                 "tp1": False, "tp2": False, "tp3": False,
                 "mode": "conservative", "entry_time": time.time(),
@@ -4690,6 +4875,7 @@ class Trader:
             print(f"[manual close failed] {symbol}: {e}")
             return {"error": str(e)}
 
+    @_exclusive_execution(entry=True)
     async def recommend_buy(self, symbol: str, side_en: str, qty, leverage=None):
         """Open a recommendation with exchange step-size normalization and fill diagnostics."""
         try:
@@ -4699,16 +4885,27 @@ class Trader:
             liquidity = await self._liquidity_snapshot(symbol)
             if not liquidity.get("allowed", False):
                 return {"error": f"{symbol} liquidity filter blocked the order: {liquidity.get('reason', '')}"}
+            if side_en not in ("LONG", "SHORT"):
+                return {"error": "Invalid recommendation side"}
             qty = float(qty)
             if qty <= 0:
                 return {"error": "invalid quantity"}
             requested_leverage = int(leverage or self.leverage)
+            market_ts = time.time()
             ticker = await self.client.get_ticker(symbol)
             market_price = float(ticker.get("lastPrice", 0) or 0)
             qty, notional, min_notional = await self.client.validate_market_open_quantity(
                 symbol, market_price, qty)
             effective_leverage, max_leverage = await self.client.clamp_leverage(
                 symbol, requested_leverage)
+            account = await self.client.get_account()
+            positions = await self.client.get_positions()
+            passed, effective_leverage, reason, _ = self.risk.check_execution_risk_gate(
+                symbol, side_en, market_price, qty, effective_leverage,
+                float(account["totalWalletBalance"]), positions, data_last_updated_ts=market_ts,
+            )
+            if not passed:
+                return {"error": reason}
             applied_leverage, _ = await self._prepare_new_position(symbol, effective_leverage)
             effective_leverage = applied_leverage or effective_leverage
             if side_en == "LONG":
@@ -4738,6 +4935,11 @@ class Trader:
                 "tp1": False, "tp2": False, "tp3": False,
                 "mode": "conservative", "entry_time": time.time(),
             }
+            fill_price = execution["avg_price"] or market_price
+            self.tp_state[symbol]["entry_price"] = fill_price
+            stop = fill_price * (1 + (-1 if side_en == "LONG" else 1) * self.risk.stop_loss_pct / 100)
+            target = fill_price * (1 + (1 if side_en == "LONG" else -1) * self.risk.take_profit_pct / 100)
+            await self._place_protective_orders(symbol, side_en, stop, target)
             print(f"[recommended order] {side_en} {symbol} qty={execution['executed_qty']} "
                   f"status={execution['status']} order={execution['order_id']}")
             return {"symbol": symbol, "side": side_en, "qty": execution["executed_qty"],

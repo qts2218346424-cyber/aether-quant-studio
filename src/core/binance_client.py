@@ -5,6 +5,7 @@ import hmac
 import json
 import math
 import time
+import uuid
 from email.utils import parsedate_to_datetime
 from decimal import Decimal, ROUND_DOWN, ROUND_UP, ROUND_HALF_UP
 from urllib.parse import urlencode
@@ -309,6 +310,34 @@ class BinanceFuturesClient:
             params["origClientOrderId"] = client_order_id
         return await self._request("GET", "/fapi/v1/order", params, signed=True)
 
+    async def _submit_single_order(self, params):
+        """Reconcile an ambiguous write without replaying it."""
+        symbol = params["symbol"]
+        client_id = params["newClientOrderId"]
+        unresolved = vars(self).setdefault("_unresolved_order_intents", {})
+        if symbol in unresolved:
+            raise RuntimeError(f"Order state requires reconciliation for {symbol}")
+        unresolved[symbol] = client_id
+        checkpoint = getattr(self, "_checkpoint_order_intents", None)
+        if checkpoint is not None and not checkpoint():
+            unresolved.pop(symbol, None)
+            raise RuntimeError(f"Order intent persistence unavailable for {symbol}")
+        try:
+            result = await self._request("POST", "/fapi/v1/order", params, signed=True)
+        except (asyncio.TimeoutError, OSError, BinanceAPIError) as exc:
+            if isinstance(exc, BinanceAPIError) and 400 <= exc.status < 500 and exc.code != -1007:
+                unresolved.pop(symbol, None)
+                raise
+            result = await self.get_order(symbol, client_order_id=client_id)
+        except Exception as exc:
+            if "-1111" in str(exc):
+                unresolved.pop(symbol, None)
+            raise
+        if not isinstance(result, dict) or not result.get("orderId"):
+            raise RuntimeError(f"Exchange order acknowledgement missing for {symbol}")
+        unresolved.pop(symbol, None)
+        return result
+
     async def place_limit_order(self, symbol: str, side: str, position_side: str,
                                 qty: float, price: float, client_order_id: str = None) -> dict:
         """GTC限价单: 价格按tickSize取整, 数量精度错误自动截断重试(网格挂单用)"""
@@ -333,6 +362,7 @@ class BinanceFuturesClient:
         normalized = await self.normalize_quantity(symbol, qty)
         if normalized <= 0:
             raise ValueError(f"quantity is below exchange minimum for {symbol}")
+        client_order_id = client_order_id or f"lim-{uuid.uuid4().hex}"
         decimals = self._qty_decimals(normalized)
         for attempt in range(decimals + 1):
             floored_qty = self._floor_qty(normalized, decimals - attempt)
@@ -348,7 +378,7 @@ class BinanceFuturesClient:
             if client_order_id:
                 params["newClientOrderId"] = client_order_id[:36]
             try:
-                return await self._request("POST", "/fapi/v1/order", params, signed=True)
+                return await self._submit_single_order(params)
             except Exception as exc:
                 if "-1111" in str(exc) and attempt < decimals:
                     continue
@@ -481,12 +511,14 @@ class BinanceFuturesClient:
         requested_quantity = None
         normalized_quantity = None
         qty = None
-        if quantity:
+        if quantity is not None:
             requested_quantity = float(quantity)
-            try:
+            if not math.isfinite(requested_quantity) or requested_quantity <= 0:
+                raise ValueError("Quantity must be finite and positive")
+            if self.live_trading_enabled and not self.paper_trading:
                 qty = await self.normalize_quantity(symbol, quantity)
-            except Exception:
-                qty = float(quantity)
+            else:
+                qty = requested_quantity
             if qty <= 0:
                 raise ValueError(f"quantity is below exchange minimum for {symbol}")
             normalized_quantity = qty
@@ -519,9 +551,10 @@ class BinanceFuturesClient:
 
         # 币安部分低价币实际下单精度低于exchangeInfo声称值(如声称3位实际只收1位),
         # 遇到-1111精度错误时逐位截断小数重试, 全市场通用无需逐币硬编码。
+        client_order_id = f"ord-{uuid.uuid4().hex}"
         decimals = self._qty_decimals(qty) if qty else 0
         for attempt in range(decimals + 1):
-            params = {"symbol": symbol, "side": side, "type": order_type}
+            params = {"symbol": symbol.upper(), "side": side, "type": order_type, "newClientOrderId": client_order_id}
             if qty:
                 floored_qty = self._floor_qty(qty, decimals - attempt)
                 if floored_qty <= 0:
@@ -545,7 +578,7 @@ class BinanceFuturesClient:
             # trader uses to advance its take-profit state only after a real fill.
             params["newOrderRespType"] = "RESULT"
             try:
-                response = await self._request("POST", "/fapi/v1/order", params, signed=True)
+                response = await self._submit_single_order(params)
                 if isinstance(response, dict):
                     response["_local_execution"] = {
                         "requested_qty": requested_quantity,
