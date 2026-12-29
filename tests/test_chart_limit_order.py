@@ -1,4 +1,6 @@
+import time
 import unittest
+from risk_manager import RiskManager
 from types import SimpleNamespace
 
 from trader import Trader
@@ -8,6 +10,12 @@ class FakeOrderClient:
     def __init__(self):
         self.position_side_calls = []
         self.limit_calls = []
+
+    async def get_account(self):
+        return {"totalWalletBalance": "10000"}
+
+    async def get_positions(self):
+        return []
 
     async def _position_side(self, direction):
         self.position_side_calls.append(direction)
@@ -28,6 +36,8 @@ class FakeOrderClient:
 def make_trader():
     trader = Trader.__new__(Trader)
     trader.client = FakeOrderClient()
+    trader.risk = RiskManager()
+    trader.last_market_data_ts = time.time()
     trader._trade_symbol_allowed = lambda symbol: symbol == "BTCUSDT"
     trader._record_execution_event = lambda *args, **kwargs: None
     return trader

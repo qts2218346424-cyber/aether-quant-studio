@@ -215,6 +215,7 @@ aether-quant-studio/
 │   │   ├── binance_client.py           #   币安 USDT 永续合约异步 REST / WebSocket 客户端与精度规则校验
 │   │   ├── risk_manager.py             #   执行层硬风控门禁、组合热力/同向约束、日损熔断与行情新鲜度熔断器
 │   │   ├── config.py                   #   Schema-v2 配置归一化、风控预设同步与同目录原子写盘
+│   │   ├── atomic_json.py              #   同目录临时文件 + fsync + os.replace 原子 JSON 持久化工具
 │   │   └── trade_journal.py            #   本地持久化成交账本、多源合并对账与 CSV/MD 战报生成
 │   ├── strategies/                     # [第 2 层 · 信号、回测与自进化]
 │   │   ├── strategy.py                 #   多因子加权技术评分（EMA/RSI背离/MACD/BOLL/ATR/VWAP/OBV）
@@ -239,6 +240,8 @@ aether-quant-studio/
 │   │   ├── binance_square_publisher.py #   币安广场 OpenAPI / 脚本安全发布桥接（环境变量隔离传参）
 │   │   └── square_history_manager.py   #   自媒体作品流水、观点点位锚定与连载关联归档
 │   ├── api/                            # [第 5 层 · 模块化 FastAPI 路由层]
+│   │   ├── access.py                   #   默认本机回环隔离、显式远程鉴权（Basic/Bearer）与跨站 Origin 拦截
+│   │   ├── order_intents.py            #   SQLite 持久化 API 下单幂等键（Idempotency-Key）与重放保护
 │   │   ├── context.py                  #   运行时单例容器
 │   │   ├── routes_market.py            #   行情、K线、指标、聪明钱、榜单与系统目录接口
 │   │   ├── routes_trading.py           #   闪电开仓、图上限价单、成交筛选与 HTML/CSV/MD 战报导出
@@ -372,7 +375,17 @@ python app.py
 # 安装测试依赖并运行全量回归套件
 pip install pytest httpx
 python -m pytest -q
+
+# 运行前端离线订单容错与重连回归测试
+node tests/order_frontend_offline.mjs
 ```
+
+### 📝 近期安全与风控加固摘要
+
+- **全端点模拟盘硬拦截**：传输层 `_request` 统一阻断模拟/非实盘模式下的全部币安写端点（下单、条件单、撤单、杠杆、保证金模式、批量单），避免任何调用路径越权触达实盘。
+- **开平仓并发互斥与持久化幂等**：落地标的级并发互斥、`newClientOrderId` 跟踪、SQLite 持久化 `Idempotency-Key` 重放保护（本地前置校验/风控否决即时释放占位，历史已完成记录按保留期自动清理）及重启状态对账恢复。
+- **配置热更新与路由安全边界**：`/api/config` 禁止绕过 `/api/mode/switch` 直接篡改实盘/模拟开关并修复清空代理落盘同步；`/api/rank_one_click` 与 `/api/auto_trade` 补齐严格入参校验与只读/急停门禁；紧急急停同步强制运行中网格进入收尾态并撤清全部开仓挂单。
+- **本机默认隔离与远程鉴权**：服务默认仅绑定 `127.0.0.1`，跨站 `Origin` 默认拒绝；需远程访问时通过环境变量 `AETHER_BIND_HOST` 与 `AETHER_WORKBENCH_PASSWORD` 显式开启认证。
 
 ---
 

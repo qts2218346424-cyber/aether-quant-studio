@@ -246,6 +246,7 @@ def test_external_change_revokes_management_even_with_same_absolute_qty(trader, 
 
 def test_same_symbol_and_mode_switch_are_locked_during_submission(trader):
     t = trader
+    t.last_market_data_ts = __import__("time").time()
     live_mode(t)
     async def run():
         entered, release = asyncio.Event(), asyncio.Event()
@@ -255,7 +256,7 @@ def test_same_symbol_and_mode_switch_are_locked_during_submission(trader):
             return fill()
         t.client.market_open_long = AsyncMock(side_effect=delayed)
         t.client.place_protective_stop = AsyncMock(return_value={"algoId":4,"algoStatus":"NEW"})
-        ctx = dict(confirmed_qty=.4, custom_leverage=2, custom_margin=20, custom_notional=40,
+        ctx = dict(verified_quote_ts=__import__("time").time(), confirmed_qty=.4, custom_leverage=2, custom_margin=20, custom_notional=40,
                    custom_sl=98, custom_tp=104)
         first = asyncio.create_task(t._execute_signal("ETHUSDT", 1, 100, candidate_context=ctx, force=True))
         await asyncio.wait_for(entered.wait(),timeout=2)

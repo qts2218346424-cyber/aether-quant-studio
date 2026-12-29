@@ -6,6 +6,8 @@ import json
 import math
 import re
 import time
+import uuid
+from email.utils import parsedate_to_datetime
 from decimal import Decimal, ROUND_DOWN, ROUND_UP, ROUND_HALF_UP
 from urllib.parse import urlencode
 
@@ -13,6 +15,28 @@ import aiohttp
 import websockets
 
 from config import load_config
+
+
+class BinanceAPIError(RuntimeError):
+    def __init__(self, status: int, data):
+        self.status = status
+        self.code = data.get("code") if isinstance(data, dict) else None
+        super().__init__(f"Binance API Error {status}: {data}")
+
+
+class OrderWriteBlocked(RuntimeError):
+    """The process vetoed a write before handing it to the transport."""
+
+
+_EXCHANGE_WRITE_PATHS = frozenset({
+    "/fapi/v1/order",
+    "/fapi/v1/algoOrder",
+    "/fapi/v1/allOpenOrders",
+    "/fapi/v1/leverage",
+    "/fapi/v1/marginType",
+    "/fapi/v1/positionSide/dual",
+    "/fapi/v1/batchOrders",
+})
 
 
 class BinanceFuturesClient:
@@ -26,6 +50,7 @@ class BinanceFuturesClient:
         self.live_trading_enabled = bool(self.cfg.get("live_trading_enabled", False))
         self.paper_trading = bool(self.cfg.get("paper_trading", True))
         self._session: aiohttp.ClientSession | None = None
+        self._rate_limit_until = 0.0
         self.time_offset: int = 0  # 本地与币安服务器时间差(ms)
         self.hedge_mode: bool | None = None  # 双向持仓(对冲)模式标记, 延迟检测
         self._quantity_rules: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {}
@@ -129,7 +154,7 @@ class BinanceFuturesClient:
 
     async def _get_session(self):
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10, connect=3))
         return self._session
 
     def _sign(self, params: dict) -> dict:
@@ -145,59 +170,77 @@ class BinanceFuturesClient:
     def _headers(self):
         return {"X-MBX-APIKEY": self.api_key}
 
+    @staticmethod
+    def _retry_after_seconds(header, fallback: float) -> float:
+        if header:
+            try:
+                seconds = float(header)
+            except (ValueError, TypeError):
+                try:
+                    seconds = parsedate_to_datetime(header).timestamp() - time.time()
+                except (ValueError, TypeError, OverflowError):
+                    return fallback
+            if math.isfinite(seconds) and seconds >= 0:
+                return max(1.0, seconds)
+        return fallback
+
     async def _request(self, method, path, params=None, signed=False):
-        if self.is_rate_limited():
-            rem = self.rate_limit_remaining_sec()
-            raise Exception(f"Binance API RateLimited ({rem}s): {self._rate_limit_reason}")
-
-        # 主动权重节流，接近 2400/min 上限时自动放慢请求节奏防 418 封禁
-        if time.time() - self._used_weight_ts < 60.0:
-            if self._used_weight_1m >= 2000:
-                await asyncio.sleep(1.5)
-            elif self._used_weight_1m >= 1600:
-                await asyncio.sleep(0.5)
-
-        session = await self._get_session()
-        url = f"{self.base_url}{path}"
+        if time.time() - self._used_weight_ts < 60 and self._used_weight_1m >= 1600:
+            await asyncio.sleep(1.5 if self._used_weight_1m >= 2000 else 0.5)
         base_params = dict(params or {})
-
-        # Signed requests occasionally fail with -1021 after Windows clock
-        # adjustments or a long sleep. Re-sync once and retry transparently.
-        for attempt in range(2):
+        remaining_read_retries = 2 if method.upper() == "GET" else 0
+        timestamp_retried = False
+        while True:
+            if self._rate_limit_until > time.time():
+                raise BinanceAPIError(429, {"msg": "Exchange cooldown active"})
+            session = await self._get_session()
             request_params = dict(base_params)
             if signed:
                 request_params = self._sign(request_params)
-            kwargs = {
-                "headers": self._headers(),
-                "params": request_params,
-            }
+            kwargs = {"headers": self._headers(), "params": request_params}
             if self.proxy:
                 kwargs["proxy"] = self.proxy
 
-            async with self._rest_sem:
-                async with session.request(method, url, **kwargs) as resp:
-                    self._update_used_weight(resp.headers)
-                    data = await resp.json(content_type=None)
-                    if resp.status == 200:
-                        return data
+            try:
+                async with self._rest_sem:
+                    upper_method = method.upper()
+                    if upper_method != "GET" and path in _EXCHANGE_WRITE_PATHS:
+                        if not self.live_trading_enabled or self.paper_trading:
+                            raise OrderWriteBlocked(f"Exchange write blocked in simulated mode: {upper_method} {path}")
+                        if upper_method == "POST" and path == "/fapi/v1/order":
+                            policy = getattr(self, "_allow_entry_now", None)
+                            if self.is_opening_order(base_params) and policy is not None and not policy():
+                                raise OrderWriteBlocked("Exchange entry blocked by the current risk state")
+                    async with session.request(method, f"{self.base_url}{path}", **kwargs) as resp:
+                        self._update_used_weight(resp.headers)
+                        status = resp.status
+                        if status in (418, 429):
+                            fallback = 120.0 if status == 418 else 5.0
+                            retry_after = self._retry_after_seconds(resp.headers.get("Retry-After"), fallback)
+                            self._rate_limit_until = max(self._rate_limit_until, time.time() + retry_after)
+                        try:
+                            data = await resp.json(content_type=None)
+                        except (ValueError, UnicodeError):
+                            if status == 200:
+                                raise BinanceAPIError(status, {"msg": "Invalid JSON response"}) from None
+                            data = {"msg": "Non-JSON exchange response"}
+                        if status in (418, 429):
+                            self._record_rate_limit(status, data, resp.headers.get("Retry-After"))
+            except (asyncio.TimeoutError, aiohttp.ClientConnectionError, ConnectionResetError):
+                if not remaining_read_retries:
+                    raise
+            else:
+                if status == 200:
+                    return data
+                if signed and not timestamp_retried and isinstance(data, dict) and data.get("code") == -1021:
+                    timestamp_retried = True
+                    await self.sync_time()
+                    continue
+                if status not in (500, 502, 503, 504) or not remaining_read_retries:
+                    raise BinanceAPIError(status, data)
 
-                    if resp.status in (418, 429):
-                        self._record_rate_limit(resp.status, data, resp.headers.get("Retry-After"))
-                        raise Exception(f"Binance API Error {resp.status}: {data}")
-
-                    is_timestamp_error = (
-                        signed
-                        and attempt == 0
-                        and isinstance(data, dict)
-                        and data.get("code") == -1021
-                    )
-                    if is_timestamp_error:
-                        await self.sync_time()
-                        continue
-
-                    raise Exception(f"Binance API Error {resp.status}: {data}")
-
-        raise Exception("Binance API timestamp retry exhausted")
+            await asyncio.sleep(0.25 * (2 ** (2 - remaining_read_retries)))
+            remaining_read_retries -= 1
 
     # ========== 行情 ==========
     async def get_klines(self, symbol, interval="5m", limit=200,
@@ -456,6 +499,43 @@ class BinanceFuturesClient:
             params["origClientOrderId"] = client_order_id
         return await self._request("GET", "/fapi/v1/order", params, signed=True)
 
+    @staticmethod
+    def is_opening_order(params):
+        if any(str(params.get(flag, "")).lower() == "true" for flag in ("reduceOnly", "closePosition")):
+            return False
+        return (params.get("side"), params.get("positionSide")) not in {("SELL", "LONG"), ("BUY", "SHORT")}
+
+    async def _submit_single_order(self, params):
+        """Reconcile an ambiguous write without replaying it."""
+        symbol = params["symbol"]
+        client_id = params["newClientOrderId"]
+        unresolved = vars(self).setdefault("_unresolved_order_intents", {})
+        if symbol in unresolved:
+            raise RuntimeError(f"Order state requires reconciliation for {symbol}")
+        unresolved[symbol] = client_id
+        checkpoint = getattr(self, "_checkpoint_order_intents", None)
+        if checkpoint is not None and not checkpoint():
+            unresolved.pop(symbol, None)
+            raise RuntimeError(f"Order intent persistence unavailable for {symbol}")
+        try:
+            result = await self._request("POST", "/fapi/v1/order", params, signed=True)
+        except OrderWriteBlocked:
+            unresolved.pop(symbol, None)
+            raise
+        except (asyncio.TimeoutError, OSError, BinanceAPIError) as exc:
+            if isinstance(exc, BinanceAPIError) and 400 <= exc.status < 500 and exc.code != -1007:
+                unresolved.pop(symbol, None)
+                raise
+            result = await self.get_order(symbol, client_order_id=client_id)
+        except Exception as exc:
+            if "-1111" in str(exc):
+                unresolved.pop(symbol, None)
+            raise
+        if not isinstance(result, dict) or not result.get("orderId"):
+            raise RuntimeError(f"Exchange order acknowledgement missing for {symbol}")
+        unresolved.pop(symbol, None)
+        return result
+
     async def place_limit_order(self, symbol: str, side: str, position_side: str,
                                 qty: float, price: float, client_order_id: str = None) -> dict:
         """GTC限价单: 价格按tickSize取整, 数量精度错误自动截断重试(网格挂单用)"""
@@ -477,15 +557,23 @@ class BinanceFuturesClient:
         tick = await self._price_tick(symbol)
         price_d = (Decimal(str(price)) / tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick
         price_str = format(price_d.normalize(), "f")
-        normalized = await self.normalize_quantity(symbol, qty)
-        if normalized <= 0:
-            raise ValueError(f"quantity is below exchange minimum for {symbol}")
+        is_hedge_exit = (side, position_side) in {("SELL", "LONG"), ("BUY", "SHORT")}
+        if is_hedge_exit:
+            normalized = await self.normalize_quantity(symbol, qty)
+            if normalized <= 0:
+                raise ValueError(f"quantity is below exchange minimum for {symbol}")
+        else:
+            normalized, _, _ = await self.validate_market_open_quantity(symbol, price_d, qty)
+        client_order_id = client_order_id or f"lim-{uuid.uuid4().hex}"
         decimals = self._qty_decimals(normalized)
         for attempt in range(decimals + 1):
+            floored_qty = self._floor_qty(normalized, decimals - attempt)
+            if floored_qty <= 0:
+                raise ValueError(f"Quantity for {symbol} rounds down to zero")
             params = {
                 "symbol": symbol.upper(), "type": "LIMIT", "timeInForce": "GTC",
                 "side": side,
-                "quantity": self._floor_qty(normalized, decimals - attempt),
+                "quantity": floored_qty,
                 "price": price_str,
                 "newOrderRespType": "RESULT",
             }
@@ -494,7 +582,7 @@ class BinanceFuturesClient:
             if client_order_id:
                 params["newClientOrderId"] = client_order_id[:36]
             try:
-                return await self._request("POST", "/fapi/v1/order", params, signed=True)
+                return await self._submit_single_order(params)
             except Exception as exc:
                 if "-1111" in str(exc) and attempt < decimals:
                     continue
@@ -543,8 +631,10 @@ class BinanceFuturesClient:
     async def validate_market_open_quantity(self, symbol: str, price, quantity) -> tuple[float, float, float]:
         """Validate a proposed opening quantity against live market-order quantity and notional limits."""
         step, min_qty, max_qty, min_notional = await self._quantity_rule(symbol)
-        normalized = (Decimal(str(quantity)) / step).to_integral_value(
-            rounding=ROUND_DOWN) * step
+        amount = Decimal(str(quantity))
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError(f"invalid quantity for {symbol}")
+        normalized = (amount / step).to_integral_value(rounding=ROUND_DOWN) * step
         if normalized <= 0 or (min_qty > 0 and normalized < min_qty):
             raise ValueError(f"quantity is below the market minimum for {symbol}")
         if max_qty > 0 and normalized > max_qty:
@@ -552,7 +642,7 @@ class BinanceFuturesClient:
                 f"quantity {normalized} exceeds market maximum {max_qty} for {symbol}"
             )
         mark_price = Decimal(str(price))
-        if mark_price <= 0:
+        if not mark_price.is_finite() or mark_price <= 0:
             raise ValueError(f"invalid market price for {symbol}")
         notional = normalized * mark_price
         if min_notional > 0 and notional < min_notional:
@@ -569,7 +659,7 @@ class BinanceFuturesClient:
 
     async def set_leverage(self, symbol, leverage):
         if not self.live_trading_enabled or self.paper_trading:
-            return {"symbol": symbol.upper(), "leverage": int(leverage), "_is_paper": True}
+            return {"symbol": symbol.upper(), "leverage": int(leverage), "_is_paper": True, "simulated": True}
         return await self._request("POST", "/fapi/v1/leverage", {
             "symbol": symbol, "leverage": leverage
         }, signed=True)
@@ -607,7 +697,7 @@ class BinanceFuturesClient:
     async def set_margin_type(self, symbol, margin_type="CROSSED"):
         """Set margin mode before opening a new futures position."""
         if not self.live_trading_enabled or self.paper_trading:
-            return {"symbol": symbol.upper(), "marginType": str(margin_type).upper(), "_is_paper": True}
+            return {"symbol": symbol.upper(), "marginType": str(margin_type).upper(), "_is_paper": True, "simulated": True}
         return await self._request("POST", "/fapi/v1/marginType", {
             "symbol": symbol, "marginType": str(margin_type).upper()
         }, signed=True)
@@ -635,12 +725,14 @@ class BinanceFuturesClient:
         requested_quantity = None
         normalized_quantity = None
         qty = None
-        if quantity:
+        if quantity is not None:
             requested_quantity = float(quantity)
-            try:
+            if not math.isfinite(requested_quantity) or requested_quantity <= 0:
+                raise ValueError("Quantity must be finite and positive")
+            if self.live_trading_enabled and not self.paper_trading:
                 qty = await self.normalize_quantity(symbol, quantity)
-            except Exception:
-                qty = float(quantity)
+            else:
+                qty = requested_quantity
             if qty <= 0:
                 raise ValueError(f"quantity is below exchange minimum for {symbol}")
             normalized_quantity = qty
@@ -673,11 +765,15 @@ class BinanceFuturesClient:
 
         # 币安部分低价币实际下单精度低于exchangeInfo声称值(如声称3位实际只收1位),
         # 遇到-1111精度错误时逐位截断小数重试, 全市场通用无需逐币硬编码。
+        client_order_id = f"ord-{uuid.uuid4().hex}"
         decimals = self._qty_decimals(qty) if qty else 0
         for attempt in range(decimals + 1):
-            params = {"symbol": symbol, "side": side, "type": order_type}
+            params = {"symbol": symbol.upper(), "side": side, "type": order_type, "newClientOrderId": client_order_id}
             if qty:
-                params["quantity"] = self._floor_qty(qty, decimals - attempt)
+                floored_qty = self._floor_qty(qty, decimals - attempt)
+                if floored_qty <= 0:
+                    raise ValueError(f"Quantity for {symbol} rounds down to zero")
+                params["quantity"] = floored_qty
             if price:
                 params["price"] = price
             if stop_price:
@@ -696,7 +792,7 @@ class BinanceFuturesClient:
             # trader uses to advance its take-profit state only after a real fill.
             params["newOrderRespType"] = "RESULT"
             try:
-                response = await self._request("POST", "/fapi/v1/order", params, signed=True)
+                response = await self._submit_single_order(params)
                 if isinstance(response, dict):
                     response["_local_execution"] = {
                         "requested_qty": requested_quantity,
@@ -847,14 +943,16 @@ class BinanceFuturesClient:
         """订阅K线流(走代理)，callback(kline_dict)"""
         streams = "/".join(f"{s.lower()}@kline_{interval}" for s in symbols)
         url = f"{self.ws_url}/stream?streams={streams}"
+        reconnect_delay = 1.0
         while True:
             try:
                 session = await self._get_session()
-                async with session.ws_connect(url, proxy=self.proxy, timeout=30) as ws:
+                async with session.ws_connect(url, proxy=self.proxy, timeout=30, heartbeat=20) as ws:
                     async for msg in ws:
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             continue
                         data = json.loads(msg.data)
+                        reconnect_delay = 1.0
                         if "data" in data:
                             k = data["data"]["k"]
                             kline = {
@@ -871,20 +969,23 @@ class BinanceFuturesClient:
                             await callback(kline)
             except Exception as e:
                 print(f"[WS] 断线重连: {e}")
-                await asyncio.sleep(3)
+            await asyncio.sleep(reconnect_delay)
+            reconnect_delay = min(60.0, reconnect_delay * 2)
 
     async def ws_mark_price(self, symbols: list, callback):
         """订阅标记价格(走代理)"""
         streams = "/".join(f"{s.lower()}@markPrice@1s" for s in symbols)
         url = f"{self.ws_url}/stream?streams={streams}"
+        reconnect_delay = 1.0
         while True:
             try:
                 session = await self._get_session()
-                async with session.ws_connect(url, proxy=self.proxy, timeout=30) as ws:
+                async with session.ws_connect(url, proxy=self.proxy, timeout=30, heartbeat=20) as ws:
                     async for msg in ws:
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             continue
                         data = json.loads(msg.data)
+                        reconnect_delay = 1.0
                         if "data" in data:
                             d = data["data"]
                             await callback({
@@ -894,7 +995,8 @@ class BinanceFuturesClient:
                             })
             except Exception as e:
                 print(f"[WS markPrice] 断线重连: {e}")
-                await asyncio.sleep(3)
+            await asyncio.sleep(reconnect_delay)
+            reconnect_delay = min(60.0, reconnect_delay * 2)
 
     async def close(self):
         if self._session and not self._session.closed:

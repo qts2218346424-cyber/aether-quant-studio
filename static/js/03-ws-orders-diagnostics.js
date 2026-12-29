@@ -22,6 +22,21 @@ function syncPositionBoundary(d) {
 }
 
 function updateUI(d) {
+  const connection = document.getElementById('ws-text');
+  const indicator = document.getElementById('ws-dot');
+  if (d.error) {
+    connection.dataset.runtimeState = 'disconnected';
+    connection.textContent = 'Account data unavailable (showing last snapshot)';
+    connection.title = String(d.error);
+    indicator.className = 'conn-dot';
+    return;
+  }
+  if (connection.dataset.runtimeState === 'disconnected' && ws?.readyState === WebSocket.OPEN) {
+    connection.dataset.runtimeState = 'connected';
+    connection.textContent = I18N[currentLanguage].connected;
+    connection.removeAttribute('title');
+    indicator.className = 'conn-dot on';
+  }
   syncPositionBoundary(d);
   // Stats
   if (d.balance !== undefined) smoothAnimateNumber(document.getElementById('s-balance'), Number(d.balance), { suffix: ' U', decimals: 2 });
@@ -777,13 +792,10 @@ async function submitQuickOrder() {
   submitBtn.textContent = '正在提交订单...';
 
   try {
-    const res = await fetch('/api/rank_one_click', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (data.error) {
+    const res = await fetchOrderIntent('/api/rank_one_click', payload);
+    const isJSON = (res.headers.get('content-type') || '').includes('application/json');
+    const data = isJSON ? await res.json() : {};
+    if (!res.ok || !isJSON || data.ok === false || data.error) {
       const errText = String(data.error || '');
       if (errText.includes('只读')) {
         errEl.innerHTML = `下单被拒绝: ${escapeHtml(errText)} <button type="button" class="btn-sm" style="margin-left:8px;padding:2px 8px;background:#10b981;color:#fff;border:none;border-radius:4px;cursor:pointer" onclick="selectTradingMode('PAPER');document.getElementById('qo-error-msg').style.display='none';">🧪 一键切模拟实盘</button>`;
@@ -1308,7 +1320,7 @@ async function closePosition(symbol, side) {
   }
   if (!confirm(`平仓 ${symbol} ${side === 'LONG' ? '多仓' : side === 'SHORT' ? '空仓' : ''}？`)) return;
   try {
-    const r = await fetch('/api/close', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({symbol, side}) });
+    const r = await fetchOrderIntent('/api/close', {symbol, side});
     const d = await r.json();
     if (d.error) alert(`平仓失败: ${symbol}\n${d.error}`);
     else if (d.ok && d.status === 'FILLED') alert(`平仓已成交: ${symbol}\n订单号 ${d.order_id || d.orderId || '-'} · 请核对剩余委托`);

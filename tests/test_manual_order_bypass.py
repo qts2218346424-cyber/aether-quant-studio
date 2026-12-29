@@ -63,7 +63,7 @@ def _make_bypass_trader() -> Trader:
 
 
 class ManualOrderBypassTests(unittest.IsolatedAsyncioTestCase):
-    async def test_rank_one_click_open_bypasses_all_diagnostics_and_guards(self):
+    async def test_rank_one_click_open_respects_hard_breaker(self):
         trader = _make_bypass_trader()
         # 同时将内存态 tp_state 也标记已有同向仓位
         trader.tp_state["ETHUSDT"] = {"side": "LONG", "orig_qty": 0.1}
@@ -86,14 +86,8 @@ class ManualOrderBypassTests(unittest.IsolatedAsyncioTestCase):
                 tp=2200.0,
             )
 
-        self.assertNotIn("error", res, msg=f"Unexpected error: {res}")
-        self.assertTrue(res.get("ok"))
-        self.assertEqual(res.get("symbol"), "ETHUSDT")
-        self.assertEqual(res.get("side"), "LONG")
-        self.assertEqual(res.get("sl"), 1900.0)
-        self.assertEqual(res.get("tp"), 2200.0)
-        # 人工主动下单直接即时市价成交，不走 300s 限价挂单等待
-        trader.client.market_open_long.assert_awaited_once()
+        self.assertIn("error", res)
+        trader.client.market_open_long.assert_not_awaited()
         trader._open_position_maker_first.assert_not_awaited()
 
     async def test_rank_one_click_open_still_respects_readonly_and_emergency_stop(self):
@@ -122,15 +116,15 @@ class ManualOrderBypassTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("急停", res_stop.get("error", ""))
         trader._open_position_maker_first.assert_not_awaited()
 
-    async def test_manual_limit_open_bypasses_risk_gate_when_not_emergency_stopped(self):
+    async def test_manual_limit_open_respects_risk_gate_even_for_manual_orders(self):
         trader = _make_bypass_trader()
         trader._trade_symbol_allowed = lambda sym: True
         trader.risk.check_execution_risk_gate = MagicMock(return_value=(False, 1, "应当被绕过", {}))
 
-        res = await trader.manual_limit_open("ETHUSDT", "BUY", 0.5, 2000.0)
-        self.assertTrue(res["ok"])
-        trader.risk.check_execution_risk_gate.assert_not_called()
-        trader.client.place_limit_order.assert_awaited_once()
+        with self.assertRaises(ValueError):
+            await trader.manual_limit_open("ETHUSDT", "BUY", 0.5, 2000.0)
+        trader.risk.check_execution_risk_gate.assert_called_once()
+        trader.client.place_limit_order.assert_not_awaited()
 
         trader.risk.trigger_emergency_stop("急停测试")
         with self.assertRaisesRegex(ValueError, "急停"):

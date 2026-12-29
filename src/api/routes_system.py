@@ -6,7 +6,7 @@ import asyncio
 import os
 import time
 import aiohttp
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from ai_committee import AICommittee
 from binance_client import BinanceFuturesClient
@@ -75,6 +75,14 @@ async def update_config(data: dict):
     cfg = load_config()
     previous_account = tuple(cfg.get(k) for k in ("api_key", "api_secret", "base_url"))
 
+    _PROTECTED_MODE_KEYS = ("live_trading_enabled", "paper_trading", "trading_mode")
+    for mode_key in _PROTECTED_MODE_KEYS:
+        if mode_key in data and data[mode_key] != cfg.get(mode_key):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{mode_key} must be changed through /api/mode/switch",
+            )
+
     def merge_dict(current: dict, incoming: dict):
         for key, value in incoming.items():
             if key in ("api_key", "api_secret", "password") and (not value or "***" in str(value)):
@@ -85,6 +93,8 @@ async def update_config(data: dict):
                 current[key] = value
 
     for k, v in data.items():
+        if k in _PROTECTED_MODE_KEYS:
+            continue
         if k in ("api_key", "api_secret") and ("***" in str(v) or v == ""):
             continue
         if k == "ai_committee" and isinstance(v, dict):
@@ -132,6 +142,17 @@ async def update_config(data: dict):
             cfg["ws_url"] = "wss://fstream.binance.com"
         account_node["ws_url"] = cfg["ws_url"]
         binance_creds_updated = True
+
+    if "proxy" in data:
+        proxy_val = (data.get("proxy") or "").strip()
+        cfg["proxy"] = proxy_val if proxy_val else None
+        account_node["proxy"] = cfg["proxy"] or ""
+
+    if "risk" in data:
+        try:
+            t.risk.parse_config(cfg.get("risk"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
 
     if binance_creds_updated and previous_account != tuple(cfg.get(k) for k in ("api_key", "api_secret", "base_url")):
         if boundary(t).active:
@@ -183,15 +204,13 @@ async def update_config(data: dict):
             t.swing_ohlc_cache.clear()
 
     if "proxy" in data:
-        proxy_val = (data.get("proxy") or "").strip()
-        cfg["proxy"] = proxy_val if proxy_val else None
         if hasattr(t, "client") and t.client:
             t.client.proxy = cfg["proxy"]
             if t.client._session and not t.client._session.closed:
                 asyncio.create_task(t.client._session.close())
 
     if "risk" in data:
-        t.risk = RiskManager(cfg["risk"])
+        t.risk.apply_config(cfg["risk"])
 
     return {"ok": True, "entry_decision_mode": cfg.get("entry_decision_mode", "strategy_direct")}
 

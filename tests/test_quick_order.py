@@ -271,5 +271,3 @@ class QuickOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(css.status_code, 200)
         self.assertIn('no-cache', css.headers.get('cache-control', ''))
         self.assertIn('must-revalidate', css.headers.get('cache-control', ''))
-
-

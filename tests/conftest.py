@@ -36,3 +36,22 @@ def load_frontend_bundle_text() -> str:
             parts.append("<script>\n" + "\n\n".join(js_chunks) + "\n</script>")
 
     return "\n\n".join(parts)
+
+
+# Tests use TestClient's synthetic non-loopback peer; supply a fixture password
+# before test modules create clients, rather than adding a production bypass.
+import os
+from starlette.testclient import TestClient
+
+_FIXTURE_PASSWORD = "offline-fixture-password"
+os.environ["AETHER_WORKBENCH_PASSWORD"] = _FIXTURE_PASSWORD
+_original_test_client_init = TestClient.__init__
+
+
+def _authenticated_test_client_init(self, app, *args, **kwargs):
+    headers = dict(kwargs.pop("headers", None) or {})
+    headers.setdefault("Authorization", f"Bearer {_FIXTURE_PASSWORD}")
+    _original_test_client_init(self, app, *args, headers=headers, **kwargs)
+
+
+TestClient.__init__ = _authenticated_test_client_init

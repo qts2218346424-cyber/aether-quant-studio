@@ -481,7 +481,23 @@ class StrategyEngine:
         if volumes is None:
             volumes = np.ones_like(closes)
 
-        # 计算所有指标
+        try:
+            closes, highs, lows, volumes = (
+                np.asarray(values, dtype=float) for values in (closes, highs, lows, volumes)
+            )
+            valid = all(values.shape == (len(closes),) and np.all(np.isfinite(values))
+                        for values in (closes, highs, lows, volumes))
+            valid = valid and all(np.all(values > 0) for values in (closes, highs, lows))
+            valid = valid and np.all(volumes >= 0)
+            if htf_closes is not None:
+                htf_closes = np.asarray(htf_closes, dtype=float)
+                valid = valid and htf_closes.ndim == 1 and np.all(np.isfinite(htf_closes)) and np.all(htf_closes > 0)
+        except (TypeError, ValueError):
+            valid = False
+        if not valid:
+            return {"signal": 0, "score": 0, "indicators": {}, "reason": "Invalid market data", "factors": []}
+
+        # Indicators
         ma_fast = calc_ma(closes, s.get("ma_fast", 7))
         ma_slow = calc_ma(closes, s.get("ma_slow", 25))
         ema9 = calc_ema(closes, 9)

@@ -7,6 +7,10 @@ from typing import Any
 logger = logging.getLogger("risk_manager")
 
 
+def _positive_finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
 class RiskManager:
     """工业级执行层硬风控管理器。
     
@@ -15,24 +19,7 @@ class RiskManager:
     """
 
     def __init__(self, cfg: dict | None = None):
-        cfg = cfg or {}
-        # 基础参数
-        self.position_size_pct = float(cfg.get("position_size_pct", 15.0))
-        self.stop_loss_pct = float(cfg.get("stop_loss_pct", 2.5))
-        self.take_profit_pct = float(cfg.get("take_profit_pct", 5.0))
-        self.max_daily_loss_pct = float(cfg.get("max_daily_loss_pct", 12.0))
-        self.max_positions = int(cfg.get("max_positions", 6))
-
-        # 增强硬风控参数
-        self.max_single_risk_pct = float(cfg.get("max_single_risk_pct", 5.0))  # 单笔最大允许风险占本金比
-        self.max_position_notional_multiple = float(cfg.get("max_position_notional_multiple", 12.0))
-        self.max_total_notional_multiple = float(cfg.get("max_total_notional_multiple", 20.0))
-        self.max_leverage_limit = int(cfg.get("max_leverage_limit", 25))  # 系统绝对杠杆硬顶
-        self.max_data_staleness_seconds = float(cfg.get("max_data_staleness_seconds", 45.0))  # 行情最大允许延迟
-        self.max_portfolio_heat_pct = float(cfg.get("max_portfolio_heat_pct", 10.0))
-        self.max_same_direction_positions = int(cfg.get("max_same_direction_positions", 4))
-        self.risk_preset = str(cfg.get("risk_preset", "balanced"))
-
+        self.apply_config(cfg)
         # 每日亏损追踪
         self._daily_realized_pnl = 0.0
         self._daily_reference_balance = 0.0
@@ -52,6 +39,36 @@ class RiskManager:
         self.last_reconciliation_time = 0.0
         self.reconciliation_status = "OK"
         self.reconciliation_discrepancies: list[dict] = []
+
+    @staticmethod
+    def parse_config(cfg: dict | None) -> dict[str, Any]:
+        cfg = {} if cfg is None else cfg
+        if not isinstance(cfg, dict):
+            raise ValueError("Risk configuration must be an object")
+        defaults = {
+            "position_size_pct": 10.0, "stop_loss_pct": 2.0, "take_profit_pct": 4.0,
+            "max_daily_loss_pct": 10.0, "max_positions": 4, "max_single_risk_pct": 3.0,
+            "max_position_notional_multiple": 6.0, "max_total_notional_multiple": 8.0,
+            "max_leverage_limit": 20, "max_data_staleness_seconds": 25.0,
+            "max_portfolio_heat_pct": 4.0, "max_same_direction_positions": 2,
+        }
+        limits = {}
+        for key, default in defaults.items():
+            raw = cfg.get(key, default)
+            try:
+                value = float(raw)
+                if isinstance(raw, bool) or not math.isfinite(value) or value < 0:
+                    raise ValueError
+                if isinstance(default, int) and (not value.is_integer() or (key == "max_leverage_limit" and value < 1)):
+                    raise ValueError
+                limits[key] = type(default)(value)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"Invalid risk setting: {key}") from None
+        limits["risk_preset"] = str(cfg.get("risk_preset", "balanced"))
+        return limits
+
+    def apply_config(self, cfg: dict | None) -> None:
+        self.__dict__.update(self.parse_config(cfg))
 
     def reset_daily(self):
         now = time.time()
@@ -92,9 +109,11 @@ class RiskManager:
 
     def check_data_freshness(self, last_update_ts: float | None) -> tuple[bool, str]:
         """检查行情数据新鲜度"""
-        if last_update_ts is None or last_update_ts <= 0:
+        if not _positive_finite(last_update_ts):
             return False, "无有效行情时间戳"
         age = time.time() - last_update_ts
+        if age < -1:
+            return False, "Market timestamp is in the future"
         if age > self.max_data_staleness_seconds:
             msg = f"行情数据延迟已达 {age:.1f} 秒 (超过上限 {self.max_data_staleness_seconds} 秒)"
             self.trip_circuit_breaker(msg)
@@ -173,15 +192,13 @@ class RiskManager:
         if self.circuit_breaker_active:
             return False, requested_leverage, f"⚡ 数据/通讯熔断生效中: {self.circuit_breaker_reason}", details
 
-        # 3. 数据新鲜度硬性拦截
-        if data_last_updated_ts and data_last_updated_ts > 0:
-            fresh, fresh_msg = self.check_data_freshness(data_last_updated_ts)
-            if not fresh:
-                return False, requested_leverage, f"数据陈旧熔断: {fresh_msg}", details
-
-        # 4. 账户余额正数检查
-        if balance <= 0:
-            return False, requested_leverage, f"账户有效余额不足 ({balance:.2f}U)", details
+        if not all(_positive_finite(value) for value in (price, quantity, requested_leverage, balance)):
+            return False, 0, "Invalid price, quantity, leverage or balance", {}
+        if sl_price is not None and not _positive_finite(sl_price):
+            return False, 0, "Invalid stop price", {}
+        fresh, fresh_msg = self.check_data_freshness(data_last_updated_ts)
+        if not fresh:
+            return False, requested_leverage, fresh_msg, details
 
         # 5. 今日最大日内亏损硬防线 (即使 force 手动下单也禁止违背日内最大亏损)
         if self._daily_reference_balance <= 0:
@@ -195,7 +212,27 @@ class RiskManager:
 
         # 6. 最大并发持仓数量
         # 计算当前已有持仓数量 (不含同币同向加仓)
-        active_symbols = {p["symbol"] for p in open_positions if abs(float(p.get("positionAmt", 0))) > 0}
+        active_symbols = set()
+        current_total_notional = 0.0
+        try:
+            for position in open_positions:
+                amount = float(position["positionAmt"])
+                if not math.isfinite(amount):
+                    raise ValueError
+                if amount:
+                    mark = float(position.get("markPrice") or position["entryPrice"])
+                    if not _positive_finite(mark) or not position["symbol"]:
+                        raise ValueError
+                    active_symbols.add(position["symbol"])
+                    current_total_notional += abs(amount) * mark
+        except (AttributeError, TypeError, KeyError, ValueError, OverflowError):
+            return False, 0, "Invalid exchange position snapshot", {}
+        if not math.isfinite(current_total_notional):
+            return False, 0, "Invalid exchange position notional", {}
+        if portfolio_heat_pct is not None and (not isinstance(portfolio_heat_pct, (int, float))
+                                               or not math.isfinite(portfolio_heat_pct)
+                                               or portfolio_heat_pct < 0):
+            return False, 0, "Invalid portfolio heat", {}
         if symbol not in active_symbols and len(active_symbols) >= self.max_positions:
             return False, requested_leverage, f"已达最大允许持仓币种数 ({self.max_positions}个)", details
 
@@ -206,6 +243,8 @@ class RiskManager:
 
         # 8. 计划名义本金与账户杠杆比例检查
         planned_notional = float(quantity) * float(price)
+        if not math.isfinite(planned_notional):
+            return False, 0, "Invalid planned notional", {}
         details["planned_notional"] = planned_notional
         
         # 单币最大名义价值上限 (不得超过账户净值的 max_position_notional_multiple 倍)
@@ -217,10 +256,6 @@ class RiskManager:
             ), details
 
         # 9. 账户总持仓名义价值上限
-        current_total_notional = sum(
-            abs(float(p.get("positionAmt", 0))) * float(p.get("markPrice") or p.get("entryPrice") or price)
-            for p in open_positions
-        )
         details["current_total_notional"] = current_total_notional
         max_total_notional = balance * self.max_total_notional_multiple
         if current_total_notional + planned_notional > max_total_notional:
@@ -278,48 +313,35 @@ class RiskManager:
         # 整理真实持仓
         real_positions = {}
         for p in exchange_positions:
-            amt = float(p.get("positionAmt", 0))
+            amt = float(p["positionAmt"])
+            if not math.isfinite(amt):
+                raise ValueError("Invalid exchange position amount")
             if abs(amt) > 1e-6:
-                real_positions[p["symbol"]] = {
-                    "amt": amt,
-                    "side": "LONG" if amt > 0 else "SHORT",
+                inferred = "LONG" if amt > 0 else "SHORT"
+                side = p.get("positionSide")
+                side = side if side in ("LONG", "SHORT") else inferred
+                real_positions[(p["symbol"], side)] = {
+                    "amt": amt, "side": side,
                     "entry_price": float(p.get("entryPrice", 0)),
                     "unrealized_pnl": float(p.get("unRealizedProfit", 0)),
                 }
 
-        # 1. 检查幽灵仓位 (交易所存在，但系统未记录)
-        for sym, r_pos in real_positions.items():
-            if sym not in internal_tp_state:
+        managed = {(key if isinstance(key, tuple) else (key, position.get("side"))): position
+                   for key, position in internal_tp_state.items()}
+        for (symbol, side), real in real_positions.items():
+            if (symbol, side) not in managed:
                 discrepancies.append({
-                    "symbol": sym,
-                    "type": "GHOST_POSITION",
-                    "severity": "HIGH",
-                    "message": f"交易所存在活跃持仓 {r_pos['side']} {abs(r_pos['amt'])}, 但系统内部未纳管 (幽灵仓位)",
-                    "exchange": r_pos,
-                    "internal": None,
+                    "symbol": symbol, "type": "GHOST_POSITION", "severity": "HIGH",
+                    "message": f"Unmanaged exchange leg: {symbol} {side}",
+                    "exchange": real, "internal": None,
                 })
-            else:
-                i_side = internal_tp_state[sym].get("side")
-                if i_side and i_side != r_pos["side"]:
-                    discrepancies.append({
-                        "symbol": sym,
-                        "type": "DIRECTION_MISMATCH",
-                        "severity": "CRITICAL",
-                        "message": f"持仓方向不符: 交易所为 {r_pos['side']}, 系统记录为 {i_side}",
-                        "exchange": r_pos,
-                        "internal": internal_tp_state[sym],
-                    })
 
-        # 2. 检查僵尸仓位 (系统记录有持仓，但交易所已无仓位)
-        for sym, i_pos in internal_tp_state.items():
-            if sym not in real_positions:
+        for (symbol, side), internal in managed.items():
+            if (symbol, side) not in real_positions:
                 discrepancies.append({
-                    "symbol": sym,
-                    "type": "ZOMBIE_POSITION",
-                    "severity": "MEDIUM",
-                    "message": f"系统记录中存在仓位 {i_pos.get('side')}, 但交易所实际已平仓 (僵尸仓位)",
-                    "exchange": None,
-                    "internal": i_pos,
+                    "symbol": symbol, "type": "ZOMBIE_POSITION", "severity": "MEDIUM",
+                    "message": f"Managed leg not open at exchange: {symbol} {side}",
+                    "exchange": None, "internal": internal,
                 })
 
         self.reconciliation_discrepancies = discrepancies
@@ -356,6 +378,9 @@ class RiskManager:
 
     def check_sl_tp(self, entry_price: float, current_price: float, side: str) -> tuple[bool, str]:
         """检查止盈止损"""
+        if not all(_positive_finite(value) for value in (entry_price, current_price)):
+            self.trip_circuit_breaker("Invalid position price for stop evaluation")
+            return False, "Invalid position price"
         if side == "LONG":
             pnl_pct = (current_price - entry_price) / entry_price * 100
         else:

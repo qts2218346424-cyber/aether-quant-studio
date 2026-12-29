@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import math
 from datetime import datetime, timedelta
-from fastapi import APIRouter
+from typing import Annotated
+from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from obsidian_bridge import obsidian_bridge
 from src.api.context import get_trader
+from src.api.order_intents import execute_order_intent
 from src.paths import DATA_DIR
 from trade_journal import journal
 from src.core.position_boundary import boundary, live
@@ -18,6 +21,7 @@ from src.core import manual_ticket
 
 logger = logging.getLogger("app.trading")
 router = APIRouter(tags=["trading"])
+OrderIntentKey = Annotated[str | None, Header(alias="Idempotency-Key")]
 
 
 @router.post("/api/manual/preview")
@@ -48,37 +52,74 @@ async def rank_preview(symbol: str, max_price: float = None, leverage: int = Non
     )
 
 
+def _parse_optional_positive_float(value, field_name: str):
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise HTTPException(status_code=422, detail=f"{field_name} must be a positive number")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail=f"{field_name} must be a positive number") from None
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise HTTPException(status_code=422, detail=f"{field_name} must be finite and positive")
+    return parsed
+
+
+def _parse_optional_positive_int(value, field_name: str):
+    parsed = _parse_optional_positive_float(value, field_name)
+    if parsed is None:
+        return None
+    if not float(parsed).is_integer():
+        raise HTTPException(status_code=422, detail=f"{field_name} must be a positive integer")
+    return int(parsed)
+
+
 @router.post("/api/rank_one_click")
-async def rank_one_click(data: dict = None):
-    """榜单一键下单(支持自定义杠杆、保证金、全仓/逐仓、方向、可选止损止盈)"""
+async def rank_one_click(data: dict = None, idempotency_key: OrderIntentKey = None):
+    """榜单一键下单(支持自定义杠杆、仓位保证金、方向、止损止盈)"""
     data = data or {}
-    return await get_trader().rank_one_click_open(
-        data.get("symbol", ""),
-        max_price=data.get("max_price"),
-        leverage=data.get("leverage"),
-        margin=data.get("margin"),
-        side=data.get("side"),
-        sl=data.get("sl"),
-        tp=data.get("tp"),
+    symbol = data.get("symbol", "")
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise HTTPException(status_code=422, detail="symbol is required")
+    max_price = _parse_optional_positive_float(data.get("max_price"), "max_price")
+    leverage = _parse_optional_positive_int(data.get("leverage"), "leverage")
+    margin = _parse_optional_positive_float(data.get("margin"), "margin")
+    sl = _parse_optional_positive_float(data.get("sl"), "sl")
+    tp = _parse_optional_positive_float(data.get("tp"), "tp")
+    side = data.get("side")
+    if side is not None and str(side).strip():
+        if str(side).strip().upper() not in ("LONG", "SHORT", "BUY", "SELL", "做多", "做空"):
+            raise HTTPException(status_code=422, detail="side must be LONG or SHORT")
+    else:
+        side = None
+    return await execute_order_intent("rank", idempotency_key, data, lambda: get_trader().rank_one_click_open(
+        symbol.strip(),
+        max_price=max_price,
+        leverage=leverage,
+        margin=margin,
+        side=side,
+        sl=sl,
+        tp=tp,
         margin_mode=data.get("margin_mode"),
-        optional_protection=bool(data.get("optional_protection", False)),
-    )
+        optional_protection=data.get("optional_protection", False) is True,
+    ))
 
 
 @router.post("/api/chart_limit_order")
-async def chart_limit_order(data: dict):
+async def chart_limit_order(data: dict, idempotency_key: OrderIntentKey = None):
     """K线图票据提交GTC限价开仓；不执行平仓、自动交易或保护单。"""
     try:
-        return await get_trader().manual_limit_open(
+        return await execute_order_intent("chart", idempotency_key, data, lambda: get_trader().manual_limit_open(
             symbol=data.get("symbol", ""),
             side=data.get("side", ""),
             quantity=data.get("quantity"),
             price=data.get("price"),
-        )
+        ))
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
-    except (RuntimeError, asyncio.TimeoutError) as exc:
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+    except (RuntimeError, OSError):
+        return JSONResponse({"ok": False, "error": "Exchange order service unavailable"}, status_code=502)
 
 
 @router.get("/api/limit/recommend")
@@ -89,10 +130,10 @@ async def limit_recommend(symbol: str, side: str = None, interval: str = None):
 
 
 @router.post("/api/limit/order")
-async def limit_order_submit(data: dict = None):
+async def limit_order_submit(data: dict = None, idempotency_key: OrderIntentKey = None):
     """一键提交带保证金/杠杆换算及成交自动挂整仓保护的 GTC 限价单。"""
     payload = data or {}
-    res = await get_trader().place_smart_limit_order(
+    res = await execute_order_intent("smart-limit", idempotency_key, payload, lambda: get_trader().place_smart_limit_order(
         symbol=payload.get("symbol", ""),
         side=payload.get("side", ""),
         limit_price=payload.get("limit_price") or payload.get("price") or 0,
@@ -101,7 +142,7 @@ async def limit_order_submit(data: dict = None):
         margin_mode=payload.get("margin_mode") or "CROSSED",
         sl=payload.get("sl"),
         tp=payload.get("tp"),
-    )
+    ))
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
 
@@ -315,15 +356,16 @@ async def export_trades_md(date: str = None):
 
 
 @router.post("/api/close")
-async def close_position(data: dict):
-    """平仓/部分平仓 {symbol, side?, ratio?, qty?}"""
-    return await get_trader().close_position(
-        data["symbol"],
-        side=data.get("side"),
-        ratio=data.get("ratio"),
-        qty=data.get("qty"),
+async def close_position(data: dict, idempotency_key: OrderIntentKey = None):
+    """平仓 {symbol}"""
+    symbol = data.get("symbol")
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise HTTPException(status_code=422, detail="symbol is required")
+    symbol = symbol.strip().upper()
+    options = {k: data[k] for k in ("side", "ratio", "qty") if k in data}
+    return await execute_order_intent(
+        "close", idempotency_key, {"symbol": symbol, **options}, lambda: get_trader().close_position(symbol, **options),
     )
-
 
 @router.get("/api/positions/protections")
 async def get_all_position_protections(force: bool = False):
@@ -354,25 +396,37 @@ async def update_position_protection(data: dict):
 
 
 @router.post("/api/auto_trade")
-async def toggle_auto(data: dict):
+async def toggle_auto(data: dict = None):
     """开关自动交易 {enabled: bool}"""
+    data = data or {}
     t = get_trader()
-    enabled = data.get("enabled", not t.auto_trade)
-    if not isinstance(enabled, bool):
-        return {"auto_trade": t.auto_trade, "error": "开关值应为布尔值"}
-    if enabled and live(t) and not boundary(t).allowed:
-        return {"auto_trade": False, "error": "尚未划分 AI 专属合约。请在交易服务中设置 AETHER_AI_SYMBOLS；默认所有实盘合约均受保护。"}
-    if enabled and (t.trading_mode == "READONLY" or t.risk.emergency_stopped):
-        return {"auto_trade": False, "error": "只读或急停状态下不可开启自动交易"}
-    t.auto_trade = enabled
+    if "enabled" in data and data["enabled"] is not None:
+        if not isinstance(data["enabled"], bool):
+            raise HTTPException(status_code=422, detail="enabled must be a boolean")
+        target = data["enabled"]
+    else:
+        target = not t.auto_trade
+    if target and live(t) and not boundary(t).allowed:
+        return {"auto_trade": False, "error": "No AI symbols configured"}
+    if target:
+        if getattr(t, "trading_mode", "") == "READONLY":
+            raise HTTPException(status_code=409, detail="Cannot enable auto_trade in READONLY mode")
+        if getattr(getattr(t, "risk", None), "emergency_stopped", False):
+            raise HTTPException(status_code=409, detail="Cannot enable auto_trade while emergency stop is active")
+    t.auto_trade = target
     return {"auto_trade": t.auto_trade}
 
 
 @router.post("/api/mode/switch")
-async def switch_trading_mode(data: dict):
+async def switch_trading_mode(data: dict = None):
     """切换交易分级模式: READONLY / SHADOW / PAPER / MICRO_LIVE / LIVE"""
-    mode = str(data.get("mode", "")).upper()
-    return get_trader().set_trading_mode(mode)
+    data = data or {}
+    mode = str(data.get("mode", "")).strip().upper()
+    try:
+        return get_trader().set_trading_mode(mode)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=f"Failed to persist trading mode: {exc}") from None
+
 
 
 @router.get("/api/approvals")

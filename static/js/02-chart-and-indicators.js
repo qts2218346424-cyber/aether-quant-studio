@@ -546,6 +546,29 @@ function openChartOrderTicket(price) {
   renderChart();
 }
 
+const pendingOrderIntentKeys = new Map();
+async function fetchOrderIntent(path, payload) {
+  const body = JSON.stringify(payload);
+  const fingerprint = path + ':' + body;
+  let key = pendingOrderIntentKeys.get(fingerprint);
+  if (!key) {
+    key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    pendingOrderIntentKeys.set(fingerprint, key);
+  }
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'Idempotency-Key': key},
+    body,
+  });
+  // A lost response, ambiguous write or active intent must keep the same key.
+  if (response.status === 422) pendingOrderIntentKeys.delete(fingerprint);
+  else if (response.ok && (response.headers.get('content-type') || '').includes('application/json')) {
+    const outcome = await response.clone().json();
+    if (outcome.ok !== false && !outcome.error) pendingOrderIntentKeys.delete(fingerprint);
+  }
+  return response;
+}
+
 async function submitChartLimitOrder(event) {
   const button = event?.currentTarget || document.getElementById('chart-order-submit');
   const status = document.getElementById('chart-order-status');
@@ -561,11 +584,7 @@ async function submitChartLimitOrder(event) {
   if (button) { button.disabled = true; button.textContent = tr('chartOrderSubmitting'); }
   if (status) { status.className = 'chart-order-status'; status.textContent = ''; }
   try {
-    const response = await fetch('/api/chart_limit_order', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({symbol, side, quantity, price})
-    });
+    const response = await fetchOrderIntent('/api/chart_limit_order', {symbol, side, quantity, price});
     const result = await response.json();
     if (!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
     if (status) { status.className = 'chart-order-status success'; status.textContent = `${tr('chartOrderSubmitted')} · ${result.status || 'NEW'}`; }

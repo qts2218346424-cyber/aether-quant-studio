@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import time
 from datetime import datetime
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from config import load_config, save_config
 from position_sizer import PositionSizer, RISK_PRESETS, compute_portfolio_heat, get_risk_preset
@@ -53,8 +54,14 @@ async def get_execution_events(format: str = None, limit: int = 100):
     )
     max_pos = getattr(risk_obj, "max_positions", None) or t.cfg.get("risk", {}).get("max_positions", 3)
     max_loss = getattr(risk_obj, "max_daily_loss_pct", None) or t.cfg.get("risk", {}).get("max_daily_loss_pct", 5.0)
-    cur_loss = getattr(risk_obj, "daily_loss_pct", 0.0) or 0.0
-    risk_blocked = getattr(risk_obj, "is_blocked", False) if risk_obj else False
+    summary = risk_obj.get_summary() if risk_obj else {}
+    reference = summary.get("daily_reference_balance", 0.0)
+    realized = summary.get("daily_realized_pnl", 0.0)
+    cur_loss = max(0.0, -realized / reference * 100) if reference > 0 else 0.0
+    risk_blocked = bool(
+        summary.get("emergency_stopped") or summary.get("circuit_breaker_active")
+        or (reference > 0 and realized <= -summary["max_daily_loss_u"])
+    )
     max_entry = t.cfg.get("risk", {}).get("max_entry_margin_pct", 20.0)
 
     if not events:
@@ -129,7 +136,7 @@ async def run_execution_diagnostics_test(data: dict = None):
             await t.client.sync_time()
             latency_ms = round((time.time() - start_t) * 1000, 1)
             try:
-                min_qty, step_size, max_qty, min_notional = await t.client._quantity_rule(symbol)
+                step_size, min_qty, max_qty, min_notional = await t.client._quantity_rule(symbol)
             except Exception as e:
                 errors.append(f"标的规则查询: {e}")
 
@@ -272,16 +279,31 @@ async def calc_risk_position_plan(data: dict):
     t = get_trader()
     cfg = load_config()
     sizer = getattr(t, "position_sizer", None) or PositionSizer(cfg)
-    balance = data.get("balance")
+    inputs = {}
+    for name in ("balance", "entry_price", "stop_price", "atr_pct", "risk_pct"):
+        value = data.get(name)
+        if value is None and name != "entry_price":
+            continue
+        try:
+            parsed = float(value)
+            if isinstance(value, bool) or not math.isfinite(parsed) or parsed <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail=f"{name} must be finite and positive") from None
+        inputs[name] = parsed
+    side = str(data.get("side") or "LONG").upper()
+    if side not in ("LONG", "SHORT"):
+        raise HTTPException(status_code=422, detail="side must be LONG or SHORT")
+    balance = inputs.get("balance")
     open_positions: list[dict] = []
-    if balance is None or float(balance or 0) <= 0:
+    if balance is None:
         try:
             acc = await t.client.get_account()
-            balance = float(acc.get("availableBalance") or acc.get("totalWalletBalance") or 1000.0)
+            balance = float(acc.get("availableBalance") or acc["totalWalletBalance"])
             raw_pos = await t.client.get_positions()
-            open_positions = [p for p in (raw_pos or []) if abs(float(p.get("positionAmt", 0) or 0)) > 0]
+            open_positions = [p for p in raw_pos if abs(float(p.get("positionAmt", 0) or 0)) > 0]
         except Exception:
-            balance = 1000.0
+            raise HTTPException(status_code=502, detail="Account snapshot unavailable") from None
 
     symbol = str(data.get("symbol") or "BTCUSDT").upper().strip()
     max_exch_lev = 20
@@ -292,11 +314,11 @@ async def calc_risk_position_plan(data: dict):
 
     plan = sizer.calculate_plan(
         balance=float(balance),
-        entry_price=float(data.get("entry_price") or 0),
-        side=str(data.get("side") or "LONG"),
-        stop_price=float(data["stop_price"]) if data.get("stop_price") else None,
-        atr_pct=float(data["atr_pct"]) if data.get("atr_pct") else None,
-        risk_pct=float(data["risk_pct"]) if data.get("risk_pct") else None,
+        entry_price=inputs["entry_price"],
+        side=side,
+        stop_price=inputs.get("stop_price"),
+        atr_pct=inputs.get("atr_pct"),
+        risk_pct=inputs.get("risk_pct"),
         max_exchange_leverage=max_exch_lev,
         preset_name=data.get("preset"),
         open_positions=open_positions,

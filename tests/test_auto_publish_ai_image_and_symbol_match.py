@@ -123,7 +123,8 @@ async def test_square_auto_publisher_uses_ai_image_when_available():
         })
         return {"id": "112233", "link": "https://binance.com/square/112233"}
 
-    with patch("openai_image_client.openai_image_client.generate_image", new=AsyncMock(return_value=fake_ai_res)), \
+    with patch("openai_image_client.openai_image_client.get_config", return_value={"enabled": True}), \
+         patch("openai_image_client.openai_image_client.generate_image", new=AsyncMock(return_value=fake_ai_res)), \
          patch("blog_ai_writer.generate_ai_blog", new=AsyncMock(return_value={"ok": False})), \
          patch("blog_auto_publish.fetch_symbol_klines_async", new=AsyncMock(return_value=[64500.0]*30)), \
          patch("blog_auto_publish.fetch_live_ticker_sync", return_value={"symbol": "BTCUSDT", "price": 64500.0, "change_24h": 1.2}), \

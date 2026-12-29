@@ -351,7 +351,7 @@ class CloseAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[3], 100)
         self.assertEqual(args[4], 110)
         self.assertEqual(args[6], 20)
-        self.assertEqual(trader.risk.recorded, [20])
+        self.assertEqual(trader.risk.recorded, [20 - (100 + 110) * 2 * 0.0005])
 
 
 class TraderInitializationTests(unittest.TestCase):

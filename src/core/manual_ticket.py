@@ -102,6 +102,7 @@ async def confirm(t, ticket: str):
         raise ValueError("确认单已过期或已提交，请核对订单记录后再试")
     expires, req, plan = entry
     check_mode(t, req)
+    quote_requested = time.time()
     price = await current_price(t, req.symbol)
     if gate is not boundary(t) or time.monotonic() >= expires:
         raise ValueError("账户或订单状态已变化，请重新预览")
@@ -115,7 +116,7 @@ async def confirm(t, ticket: str):
            "custom_margin": req.margin, "custom_leverage": req.leverage,
            "custom_margin_mode": req.margin_mode,
            "custom_sl": plan["sl"], "custom_tp": plan["tp"],
-           "manual_optional_protection": True, "expires": expires}
+           "manual_optional_protection": True, "expires": expires, "verified_quote_ts": quote_requested}
     result = await t._execute_signal(req.symbol, 1 if req.side == "LONG" else -1,
                                      price, candidate_context=ctx, force=True)
     return result or {"ok": False, "error": "尚未确认成交，请核对订单记录"}

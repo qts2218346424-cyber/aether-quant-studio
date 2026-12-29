@@ -372,7 +372,7 @@ pie title 交易违纪类型分布
         if not vp or not vp.exists():
             return {"ok": False, "error": "请先配置有效且存在的 Obsidian Vault 路径"}
 
-        strategies = self.scan_strategies(force_refresh=True)
+        strategies = self.scan_strategies(force_refresh=True, vault_path=vp)
 
         # 1. 扫描所有实盘复盘日记
         review_dir = vp / "02-交易复盘" / "每日总结"
@@ -589,15 +589,15 @@ pie title 交易违纪类型分布
             "message": f"成功完成知识库自维护编译！已更新 MOC 索引地图与 {len(strategies)} 篇策略双向链接。"
         }
 
-    def scan_strategies(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+    def scan_strategies(self, force_refresh: bool = False, *, vault_path: Optional[Path] = None) -> List[Dict[str, Any]]:
         """扫描并解析知识库中的策略笔记，仅检索真正的量化交易策略"""
-        if not force_refresh and self._cached_strategies and self._last_scan_time:
+        if vault_path is None and not force_refresh and self._cached_strategies and self._last_scan_time:
             if (datetime.now() - self._last_scan_time).total_seconds() < 60:
                 # 检查缓存是否含有非策略文件，如有则强制刷新
                 if all("01-交易策略" in str(s.get("relative_path", "")) for s in self._cached_strategies):
                     return self._cached_strategies
 
-        vp = self.get_vault_path()
+        vp = vault_path or self.get_vault_path()
         if not vp or not vp.exists():
             return []
 
@@ -657,8 +657,9 @@ pie title 交易违纪类型分布
                         seen_titles.add(parsed["title"])
                         strategies.append(parsed)
 
-        self._cached_strategies = strategies
-        self._last_scan_time = datetime.now()
+        if vault_path is None:
+            self._cached_strategies = strategies
+            self._last_scan_time = datetime.now()
         return strategies
 
     def _parse_strategy_markdown(self, content: str, file_path: Path, vault_root: Path) -> Optional[Dict[str, Any]]:

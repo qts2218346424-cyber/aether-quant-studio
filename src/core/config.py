@@ -412,6 +412,7 @@ def save_normalized_config(cfg: dict[str, Any]) -> None:
 
 
 def save_config(cfg: dict[str, Any]) -> None:
-    """Legacy direct writer retained for callers outside the migration step."""
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    """Persist legacy config shape atomically without changing callers' schema."""
+    from src.core.atomic_json import atomic_write_json
+
+    atomic_write_json(Path(CONFIG_PATH), cfg)

@@ -233,4 +233,3 @@ def test_binance_client_rate_limit_recovery_probe():
             assert client._used_weight_1m == 12
 
     asyncio.run(_run())
-

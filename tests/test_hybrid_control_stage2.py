@@ -102,7 +102,7 @@ def _build_test_trader(tmp_path) -> Trader:
     t.htf_interval = "1h"
     t.swing_interval = "1h"
     t.symbols = ["SOLUSDT", "PEPEUSDT"]
-    t.last_market_data_ts = 1e12
+    t.last_market_data_ts = __import__("time").time()
     t.typesafe_engine = SimpleNamespace(enabled=False, autonomous_enabled=False)
     t._cooldown_until = {}
 

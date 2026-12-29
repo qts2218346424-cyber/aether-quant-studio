@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 
 import src  # noqa: F401 - 初始化分层包搜索路径
 from src.paths import REPORTS_DIR, STATIC_DIR
+from src.api.access import WorkbenchAccess, _loopback
 from src.api.context import square_auto_publisher, trader, ws_clients
 from src.core.ip_relay import ip_relay
 from src.api import (
@@ -69,6 +70,8 @@ app = FastAPI(
     version="3.0.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(WorkbenchAccess)
 
 
 _HTML_NO_CACHE_HEADERS = {
@@ -131,4 +134,7 @@ __all__ = [
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8800)))
+    host = os.environ.get("AETHER_BIND_HOST", "127.0.0.1")
+    if not _loopback(host) and not os.environ.get("AETHER_WORKBENCH_PASSWORD"):
+        raise SystemExit("Remote binding requires AETHER_WORKBENCH_PASSWORD")
+    uvicorn.run(app, host=host, port=int(os.environ.get("PORT", 8800)))

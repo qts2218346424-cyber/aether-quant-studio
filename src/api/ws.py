@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 import numpy as np
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -27,6 +28,18 @@ def _json_default(obj):
     if isinstance(obj, np.ndarray):
         return obj.tolist()
     return str(obj)
+
+
+def _sanitize_json(value):
+    if isinstance(value, (float, np.floating)):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _sanitize_json(item) for key, item in value.items()}
+    if isinstance(value, np.ndarray):
+        return _sanitize_json(value.tolist())
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(item) for item in value]
+    return value
 
 
 async def get_ws_snapshot() -> dict:
@@ -56,7 +69,7 @@ async def websocket_endpoint(ws: WebSocket):
     try:
         while True:
             status = await get_ws_snapshot()
-            await ws.send_text(json.dumps(status, default=_json_default))
+            await ws.send_text(json.dumps(_sanitize_json(status), default=_json_default, allow_nan=False))
             await asyncio.sleep(1)
     except WebSocketDisconnect:
         if ws in ws_clients:
