@@ -193,12 +193,15 @@ class PositionSizer:
         min_notional: float = 5.0,
     ) -> dict[str, Any]:
         """先定结构止损 -> 再按 R 风险预算倒推仓位 -> 强平安全缓冲限杠杆 -> 生成 1R/1.5R/2.5R/4R 目标。"""
-        bal = float(balance or 0.0)
-        entry = float(entry_price or 0.0)
+        try:
+            bal = float(balance or 0.0)
+            entry = float(entry_price or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            bal = entry = 0.0
         side_norm = "LONG" if str(side).upper() in ("LONG", "BUY", "做多") else "SHORT"
         settings = self.resolve_settings(preset_name)
 
-        if bal <= 0 or entry <= 0:
+        if not (math.isfinite(bal) and bal > 0 and math.isfinite(entry) and entry > 0):
             return {
                 "allowed": False,
                 "reason": "账户余额或入场价格无效",

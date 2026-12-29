@@ -7,6 +7,10 @@ from typing import Any
 logger = logging.getLogger("risk_manager")
 
 
+def _positive_finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
 class RiskManager:
     """工业级执行层硬风控管理器。
     
@@ -15,24 +19,7 @@ class RiskManager:
     """
 
     def __init__(self, cfg: dict | None = None):
-        cfg = cfg or {}
-        # 基础参数
-        self.position_size_pct = float(cfg.get("position_size_pct", 10.0))
-        self.stop_loss_pct = float(cfg.get("stop_loss_pct", 2.0))
-        self.take_profit_pct = float(cfg.get("take_profit_pct", 4.0))
-        self.max_daily_loss_pct = float(cfg.get("max_daily_loss_pct", 10.0))
-        self.max_positions = int(cfg.get("max_positions", 4))
-
-        # 增强硬风控参数
-        self.max_single_risk_pct = float(cfg.get("max_single_risk_pct", 3.0))  # 单笔最大允许风险占本金比
-        self.max_position_notional_multiple = float(cfg.get("max_position_notional_multiple", 6.0))
-        self.max_total_notional_multiple = float(cfg.get("max_total_notional_multiple", 8.0))
-        self.max_leverage_limit = int(cfg.get("max_leverage_limit", 20))  # 系统绝对杠杆硬顶
-        self.max_data_staleness_seconds = float(cfg.get("max_data_staleness_seconds", 25.0))  # 行情最大允许延迟
-        self.max_portfolio_heat_pct = float(cfg.get("max_portfolio_heat_pct", 4.0))
-        self.max_same_direction_positions = int(cfg.get("max_same_direction_positions", 2))
-        self.risk_preset = str(cfg.get("risk_preset", "balanced"))
-
+        self.apply_config(cfg)
         # 每日亏损追踪
         self._daily_realized_pnl = 0.0
         self._daily_reference_balance = 0.0
@@ -52,6 +39,25 @@ class RiskManager:
         self.last_reconciliation_time = 0.0
         self.reconciliation_status = "OK"
         self.reconciliation_discrepancies: list[dict] = []
+
+    def apply_config(self, cfg: dict | None) -> None:
+        cfg = cfg or {}
+        # 基础参数
+        self.position_size_pct = float(cfg.get("position_size_pct", 10.0))
+        self.stop_loss_pct = float(cfg.get("stop_loss_pct", 2.0))
+        self.take_profit_pct = float(cfg.get("take_profit_pct", 4.0))
+        self.max_daily_loss_pct = float(cfg.get("max_daily_loss_pct", 10.0))
+        self.max_positions = int(cfg.get("max_positions", 4))
+
+        # 增强硬风控参数
+        self.max_single_risk_pct = float(cfg.get("max_single_risk_pct", 3.0))  # 单笔最大允许风险占本金比
+        self.max_position_notional_multiple = float(cfg.get("max_position_notional_multiple", 6.0))
+        self.max_total_notional_multiple = float(cfg.get("max_total_notional_multiple", 8.0))
+        self.max_leverage_limit = int(cfg.get("max_leverage_limit", 20))  # 系统绝对杠杆硬顶
+        self.max_data_staleness_seconds = float(cfg.get("max_data_staleness_seconds", 25.0))  # 行情最大允许延迟
+        self.max_portfolio_heat_pct = float(cfg.get("max_portfolio_heat_pct", 4.0))
+        self.max_same_direction_positions = int(cfg.get("max_same_direction_positions", 2))
+        self.risk_preset = str(cfg.get("risk_preset", "balanced"))
 
     def reset_daily(self):
         now = time.time()
@@ -92,7 +98,7 @@ class RiskManager:
 
     def check_data_freshness(self, last_update_ts: float | None) -> tuple[bool, str]:
         """检查行情数据新鲜度"""
-        if last_update_ts is None or last_update_ts <= 0:
+        if not _positive_finite(last_update_ts):
             return False, "无有效行情时间戳"
         age = time.time() - last_update_ts
         if age > self.max_data_staleness_seconds:
@@ -173,15 +179,13 @@ class RiskManager:
         if self.circuit_breaker_active:
             return False, requested_leverage, f"⚡ 数据/通讯熔断生效中: {self.circuit_breaker_reason}", details
 
-        # 3. 数据新鲜度硬性拦截
-        if data_last_updated_ts and data_last_updated_ts > 0:
-            fresh, fresh_msg = self.check_data_freshness(data_last_updated_ts)
-            if not fresh:
-                return False, requested_leverage, f"数据陈旧熔断: {fresh_msg}", details
-
-        # 4. 账户余额正数检查
-        if balance <= 0:
-            return False, requested_leverage, f"账户有效余额不足 ({balance:.2f}U)", details
+        if not all(_positive_finite(value) for value in (price, quantity, requested_leverage, balance)):
+            return False, 0, "Invalid price, quantity, leverage or balance", {}
+        if sl_price is not None and not _positive_finite(sl_price):
+            return False, 0, "Invalid stop price", {}
+        fresh, fresh_msg = self.check_data_freshness(data_last_updated_ts)
+        if not fresh:
+            return False, requested_leverage, fresh_msg, details
 
         # 5. 今日最大日内亏损硬防线 (即使 force 手动下单也禁止违背日内最大亏损)
         if self._daily_reference_balance <= 0:
@@ -356,6 +360,9 @@ class RiskManager:
 
     def check_sl_tp(self, entry_price: float, current_price: float, side: str) -> tuple[bool, str]:
         """检查止盈止损"""
+        if not all(_positive_finite(value) for value in (entry_price, current_price)):
+            self.trip_circuit_breaker("Invalid position price for stop evaluation")
+            return False, "Invalid position price"
         if side == "LONG":
             pnl_pct = (current_price - entry_price) / entry_price * 100
         else:

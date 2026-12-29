@@ -342,6 +342,13 @@ class TestTypeSafeEngine(unittest.TestCase):
             },
         })
 
+        bridge = MagicMock()
+        bridge.match_strategies_for_symbol.return_value = {
+            "ok": True, "best_match": {"title": "Synthetic breakout", "direction": "LONG"},
+        }
+        bridge.analyze_habits.return_value = {"overall_score": 90}
+        engine.obsidian_bridge = bridge
+
         mock_resp = MagicMock()
         mock_resp.choices = {
             "signal_action": MagicMock(choice="LONG", confidence=0.88),

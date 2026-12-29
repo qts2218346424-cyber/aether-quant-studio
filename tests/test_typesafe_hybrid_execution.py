@@ -1,6 +1,7 @@
 """Tests for Dual-Engine Hybrid Mode (Gatekeeper + Autonomous Hunter) in Trader."""
 
 import asyncio
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -34,6 +35,7 @@ class TestTypesafeHybridExecution(unittest.IsolatedAsyncioTestCase):
             self.trader.client.get_positions = AsyncMock(return_value=[])
             self.trader.auto_trade = True
             self.trader.running = True
+            self.trader.last_market_data_ts = time.time()
 
     async def test_hybrid_mode_autonomous_hunter_pre_reviewed_passthrough(self):
         """When Autonomous Hunter discovers an S-tier setup, _execute_signal accepts review directly."""

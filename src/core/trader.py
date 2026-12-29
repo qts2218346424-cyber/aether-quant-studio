@@ -1,5 +1,6 @@
 """交易执行模块 v2 - 适配多因子策略引擎"""
 import asyncio
+import uuid
 import copy
 import json
 import math
@@ -487,6 +488,7 @@ class Trader:
                 return await self.client.market_open_long(symbol, qty)
             return await self.client.market_open_short(symbol, qty)
 
+        submitted = False
         try:
             tick = await self.client._price_tick(symbol)
             ref_d = Decimal(str(ref_price))
@@ -506,9 +508,12 @@ class Trader:
                 (Decimal(str(limit_price)) / Decimal(str(tick))).quantize(
                     Decimal("1"), rounding=ROUND_DOWN if side == "BUY" else ROUND_UP)
                 * Decimal(str(tick)))
-            cid = f"mkr-{symbol[:8]}-{int(time.time() * 1000) % 1000000}"
+            cid = f"mkr-{uuid.uuid4().hex}"
+            submitted = True
             order = await self.client.place_limit_order(
                 symbol, side, position_side, qty, float(limit_price), cid)
+            if order.get("_is_paper"):
+                return {**order, "status": "CANCELED", "_abandoned": True}
             status = str(order.get("status", "")).upper()
             if status == "FILLED":
                 print(f"[maker] {symbol} {side} 限价单立即成交@{order.get('avgPrice')} (maker)")
@@ -529,20 +534,24 @@ class Trader:
                         break
                 except Exception:
                     pass
-            # 超时未成交: 撤限价单, 放弃本轮(不市价追入)
+            # Resolve cancellation against the actual final cumulative fill.
             try:
-                await self.client.cancel_order(symbol, order_id=oid)
+                final = await self.client.cancel_order(symbol, order_id=oid, client_order_id=cid)
             except Exception:
-                pass
-            print(f"[maker] {symbol} {side} 限价单{wait:.0f}s未成交@{limit_price}, "
-                  f"撤单放弃(等下一轮信号)")
-            return {"status": "CANCELED", "_abandoned": True, "orderId": oid,
-                    "avgPrice": 0, "executedQty": 0, "cumQuote": 0}
-        except Exception as e:
-            print(f"[maker] {symbol} {side} 限价流程异常({e}), 直接市价")
-            if side == "BUY":
-                return await self.client.market_open_long(symbol, qty)
-            return await self.client.market_open_short(symbol, qty)
+                final = None
+            terminal_statuses = {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
+            if not isinstance(final, dict) or str(final.get("status", "")).upper() not in terminal_statuses or "executedQty" not in final:
+                final = await self.client.get_order(symbol, order_id=oid, client_order_id=cid)
+            if str(final.get("status", "")).upper() not in terminal_statuses or "executedQty" not in final:
+                raise RuntimeError("Maker order has no confirmed final execution state")
+            final.setdefault("_local_execution", order.get("_local_execution", {}))
+            if self._number(final.get("executedQty")) <= 0:
+                final["_abandoned"] = True
+            return final
+        except Exception:
+            if submitted:
+                self.risk.trip_circuit_breaker(f"Unconfirmed maker order state: {symbol}")
+            raise
 
     def watch_symbols(self) -> list[str]:
         """完整监控列表 = 当前持仓(优先) + 配置观察币, 去重"""
@@ -1232,7 +1241,8 @@ class Trader:
                 last_closed = self._last_closed_time.get(sym)
                 if last_closed is not None and closed_k[0] > last_closed:
                     await self._on_kline(self._to_kline(sym, closed_k, True))
-                self._last_closed_time[sym] = closed_k[0]
+                elif last_closed is None:
+                    self._last_closed_time[sym] = closed_k[0]
                 # 喂当前形成中的K线(更新缓存+推送前端)
                 await self._on_kline(self._to_kline(sym, forming_k, False))
 
@@ -1576,10 +1586,17 @@ class Trader:
 
     async def _on_kline(self, kline: dict):
         """WebSocket/REST 轮询K线回调"""
+        sym = kline["symbol"]
+        open_time = kline.get("open_time")
+        if not isinstance(open_time, int) or open_time <= 0:
+            return
+        if open_time <= self._last_closed_time.get(sym, 0):
+            return
+        if kline["is_closed"]:
+            self._last_closed_time[sym] = open_time
         self.last_market_data_ts = time.time()
         if self.risk.circuit_breaker_active and "行情" in self.risk.circuit_breaker_reason:
             self.risk.reset_circuit_breaker()
-        sym = kline["symbol"]
         # 保存最新tick供前端实时渲染
         self.latest_klines[sym] = kline
         if sym not in self.klines_cache:
@@ -1596,11 +1613,6 @@ class Trader:
                 if len(cache[key]) > 300:
                     cache[key].pop(0)
             await self._evaluate(sym)
-        else:
-            if cache["closes"]:
-                cache["closes"][-1] = kline["close"]
-                cache["highs"][-1] = max(cache["highs"][-1], kline["high"])
-                cache["lows"][-1] = min(cache["lows"][-1], kline["low"])
 
     async def _evaluate(self, symbol: str):
         """多因子策略评估"""
@@ -2577,10 +2589,6 @@ class Trader:
                 order_id=execution["order_id"], exchange_status=execution["status"],
             )
             print(f"[close] {symbol} {side} | {reason} | qty={actual_qty} | PnL={pnl:+.4f}U")
-            try:
-                await self.client.cancel_all_orders(symbol)
-            except Exception:
-                pass
             return {"ok": execution["completed"], **execution, "exit_price": exit_price}
         except Exception as e:
             print(f"[close failed] {symbol}: {e}")
@@ -2695,6 +2703,11 @@ class Trader:
         if mode not in valid_modes:
             return {"ok": False, "error": f"不支持的交易模式: {mode}, 必须是 {valid_modes}"}
         old_mode = self.trading_mode
+        live_enabled = mode in ("MICRO_LIVE", "LIVE")
+        from config import load_config, save_normalized_config
+        cfg = load_config()
+        cfg.update(trading_mode=mode, live_trading_enabled=live_enabled, paper_trading=not live_enabled)
+        save_normalized_config(cfg)
         self.trading_mode = mode
         if mode == "READONLY":
             self.auto_trade = False
@@ -2710,12 +2723,9 @@ class Trader:
             self.live_trading_enabled = True
             self.paper_trading = False
 
-        from config import load_config, save_config
-        cfg = load_config()
-        cfg["trading_mode"] = mode
-        cfg["live_trading_enabled"] = self.live_trading_enabled
-        cfg["paper_trading"] = self.paper_trading
-        save_config(cfg)
+        self.client.live_trading_enabled = self.live_trading_enabled
+        self.client.paper_trading = self.paper_trading
+        self.client.cfg = cfg
         self.cfg = cfg
 
         print(f"🔄 [交易模式切换] {old_mode} → {mode} (实盘开仓: {self.live_trading_enabled}, 纸面模拟: {self.paper_trading})")
@@ -4567,6 +4577,10 @@ class Trader:
 
     async def manual_order(self, symbol: str, side: str, qty: float):
         """Place a user-requested market order and retain its exchange fill result."""
+        side = str(side).strip().upper()
+        if side not in ("BUY", "SELL"):
+            return {"error": "Order side must be BUY or SELL"}
+        side_en = "LONG" if side == "BUY" else "SHORT"
         symbol = self._normalize_symbols([symbol])[0] if self._normalize_symbols([symbol]) else ""
         if not self._trade_symbol_allowed(symbol):
             return {"error": f"{symbol or 'symbol'} is not in the selected trading universe"}
@@ -4580,26 +4594,22 @@ class Trader:
         balance = float(account.get("totalWalletBalance", 0))
         open_positions = await self.client.get_positions()
         
-        # 获取当前市价
-        ref_price = 0.0
         try:
-            k_cache = self.latest_klines.get(symbol) or {}
-            ref_price = float(k_cache.get("close", 0))
-            if ref_price <= 0:
-                ticker = await self.client.get_ticker(symbol)
-                ref_price = float(ticker.get("lastPrice", 0))
+            sample_started = time.time()
+            ticker = await self.client.get_ticker(symbol)
+            ref_price = float(ticker["lastPrice"])
         except Exception:
-            pass
+            return {"error": "Fresh reference price unavailable"}
 
         passed, eff_lev, gate_reason, gate_details = self.risk.check_execution_risk_gate(
             symbol=symbol,
             side=side_en,
-            price=ref_price or 1.0,
+            price=ref_price,
             quantity=qty,
             requested_leverage=self.leverage,
             balance=balance,
             open_positions=open_positions,
-            data_last_updated_ts=self.last_market_data_ts,
+            data_last_updated_ts=sample_started,
             is_force=True,
         )
         if not passed:

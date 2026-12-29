@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from fastapi.testclient import TestClient
 
 import app as main_app
@@ -113,6 +114,7 @@ def test_risk_manager_gate_supports_portfolio_heat():
         balance=1000.0,
         open_positions=[],
         sl_price=98.0,
+        data_last_updated_ts=time.time(),
         portfolio_heat_pct=2.7,
         same_direction_count=0,
     )

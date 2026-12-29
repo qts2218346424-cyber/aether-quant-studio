@@ -80,7 +80,7 @@ def test_compile_vault_and_live_attribution(temp_vault):
         bridge.set_vault_path(str(temp_vault))
 
         # 扫描解析策略
-        strats = bridge.scan_strategies(force_refresh=True)
+        strats = bridge.scan_strategies(force_refresh=True, vault_path=temp_vault)
         assert len(strats) >= 7
         titles = [s["title"] for s in strats]
         assert "动态安全网格马丁策略 (Dynamic Safety-Grid DCA)" in titles
@@ -266,7 +266,7 @@ def test_dashboard_and_daily_tasks(temp_vault):
     assert "00-量化交易员仪表盘_Dashboard" in moc_txt
     assert "00-每日交易待办与纪律清单" in moc_txt
     # 验证策略笔记精准识别，不把看板/仪表盘/待办误判为策略笔记
-    strats = bridge.scan_strategies(force_refresh=True)
+    strats = bridge.scan_strategies(force_refresh=True, vault_path=temp_vault)
     assert len(strats) >= 7
     for s in strats:
         assert "仪表盘" not in s["title"]
@@ -311,7 +311,7 @@ def test_square_blog_module_and_api(temp_vault, monkeypatch):
         assert "binance_square" in sample_txt
 
         # 4. 验证策略扫描保持纯粹（排除博客笔记）
-        strats = bridge.scan_strategies(force_refresh=True)
+        strats = bridge.scan_strategies(force_refresh=True, vault_path=temp_vault)
         assert len(strats) == 7
         for s in strats:
             assert "04-币安广场" not in s["relative_path"]

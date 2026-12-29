@@ -53,8 +53,14 @@ async def get_execution_events(format: str = None, limit: int = 100):
     )
     max_pos = getattr(risk_obj, "max_positions", None) or t.cfg.get("risk", {}).get("max_positions", 3)
     max_loss = getattr(risk_obj, "max_daily_loss_pct", None) or t.cfg.get("risk", {}).get("max_daily_loss_pct", 5.0)
-    cur_loss = getattr(risk_obj, "daily_loss_pct", 0.0) or 0.0
-    risk_blocked = getattr(risk_obj, "is_blocked", False) if risk_obj else False
+    summary = risk_obj.get_summary() if risk_obj else {}
+    reference = summary.get("daily_reference_balance", 0.0)
+    realized = summary.get("daily_realized_pnl", 0.0)
+    cur_loss = max(0.0, -realized / reference * 100) if reference > 0 else 0.0
+    risk_blocked = bool(
+        summary.get("emergency_stopped") or summary.get("circuit_breaker_active")
+        or (reference > 0 and realized <= -summary["max_daily_loss_u"])
+    )
     max_entry = t.cfg.get("risk", {}).get("max_entry_margin_pct", 20.0)
 
     if not events:
@@ -129,7 +135,7 @@ async def run_execution_diagnostics_test(data: dict = None):
             await t.client.sync_time()
             latency_ms = round((time.time() - start_t) * 1000, 1)
             try:
-                min_qty, step_size, max_qty, min_notional = await t.client._quantity_rule(symbol)
+                step_size, min_qty, max_qty, min_notional = await t.client._quantity_rule(symbol)
             except Exception as e:
                 errors.append(f"标的规则查询: {e}")
 

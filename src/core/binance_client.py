@@ -5,6 +5,7 @@ import hmac
 import json
 import math
 import time
+from email.utils import parsedate_to_datetime
 from decimal import Decimal, ROUND_DOWN, ROUND_UP, ROUND_HALF_UP
 from urllib.parse import urlencode
 
@@ -12,6 +13,13 @@ import aiohttp
 import websockets
 
 from config import load_config
+
+
+class BinanceAPIError(RuntimeError):
+    def __init__(self, status: int, data):
+        self.status = status
+        self.code = data.get("code") if isinstance(data, dict) else None
+        super().__init__(f"Binance API Error {status}: {data}")
 
 
 class BinanceFuturesClient:
@@ -25,6 +33,7 @@ class BinanceFuturesClient:
         self.live_trading_enabled = bool(self.cfg.get("live_trading_enabled", False))
         self.paper_trading = bool(self.cfg.get("paper_trading", True))
         self._session: aiohttp.ClientSession | None = None
+        self._rate_limit_until = 0.0
         self.time_offset: int = 0  # 本地与币安服务器时间差(ms)
         self.hedge_mode: bool | None = None  # 双向持仓(对冲)模式标记, 延迟检测
         self._quantity_rules: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {}
@@ -47,7 +56,7 @@ class BinanceFuturesClient:
 
     async def _get_session(self):
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10, connect=3))
         return self._session
 
     def _sign(self, params: dict) -> dict:
@@ -63,42 +72,63 @@ class BinanceFuturesClient:
     def _headers(self):
         return {"X-MBX-APIKEY": self.api_key}
 
-    async def _request(self, method, path, params=None, signed=False):
-        session = await self._get_session()
-        url = f"{self.base_url}{path}"
-        base_params = dict(params or {})
+    @staticmethod
+    def _retry_after_seconds(header, fallback: float) -> float:
+        if header:
+            try:
+                seconds = float(header)
+            except (ValueError, TypeError):
+                try:
+                    seconds = parsedate_to_datetime(header).timestamp() - time.time()
+                except (ValueError, TypeError, OverflowError):
+                    return fallback
+            if math.isfinite(seconds) and seconds >= 0:
+                return max(1.0, seconds)
+        return fallback
 
-        # Signed requests occasionally fail with -1021 after Windows clock
-        # adjustments or a long sleep. Re-sync once and retry transparently.
-        for attempt in range(2):
+    async def _request(self, method, path, params=None, signed=False):
+        base_params = dict(params or {})
+        remaining_read_retries = 2 if method.upper() == "GET" else 0
+        timestamp_retried = False
+        while True:
+            if self._rate_limit_until > time.monotonic():
+                raise BinanceAPIError(429, {"msg": "Exchange cooldown active"})
+            session = await self._get_session()
             request_params = dict(base_params)
             if signed:
                 request_params = self._sign(request_params)
-            kwargs = {
-                "headers": self._headers(),
-                "params": request_params,
-            }
+            kwargs = {"headers": self._headers(), "params": request_params}
             if self.proxy:
                 kwargs["proxy"] = self.proxy
 
-            async with session.request(method, url, **kwargs) as resp:
-                data = await resp.json(content_type=None)
-                if resp.status == 200:
+            try:
+                async with session.request(method, f"{self.base_url}{path}", **kwargs) as resp:
+                    status = resp.status
+                    if status in (418, 429):
+                        fallback = 120.0 if status == 418 else 5.0
+                        retry_after = self._retry_after_seconds(resp.headers.get("Retry-After"), fallback)
+                        self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + retry_after)
+                    try:
+                        data = await resp.json(content_type=None)
+                    except (ValueError, UnicodeError):
+                        if status == 200:
+                            raise BinanceAPIError(status, {"msg": "Invalid JSON response"}) from None
+                        data = {"msg": "Non-JSON exchange response"}
+            except (asyncio.TimeoutError, aiohttp.ClientConnectionError, ConnectionResetError):
+                if not remaining_read_retries:
+                    raise
+            else:
+                if status == 200:
                     return data
-
-                is_timestamp_error = (
-                    signed
-                    and attempt == 0
-                    and isinstance(data, dict)
-                    and data.get("code") == -1021
-                )
-                if is_timestamp_error:
+                if signed and not timestamp_retried and isinstance(data, dict) and data.get("code") == -1021:
+                    timestamp_retried = True
                     await self.sync_time()
                     continue
+                if status not in (502, 503, 504) or not remaining_read_retries:
+                    raise BinanceAPIError(status, data)
 
-                raise Exception(f"Binance API Error {resp.status}: {data}")
-
-        raise Exception("Binance API timestamp retry exhausted")
+            await asyncio.sleep(0.25 * (2 ** (2 - remaining_read_retries)))
+            remaining_read_retries -= 1
 
     # ========== 行情 ==========
     async def get_klines(self, symbol, interval="5m", limit=200,
@@ -305,10 +335,13 @@ class BinanceFuturesClient:
             raise ValueError(f"quantity is below exchange minimum for {symbol}")
         decimals = self._qty_decimals(normalized)
         for attempt in range(decimals + 1):
+            floored_qty = self._floor_qty(normalized, decimals - attempt)
+            if floored_qty <= 0:
+                raise ValueError(f"Quantity for {symbol} rounds down to zero")
             params = {
                 "symbol": symbol.upper(), "type": "LIMIT", "timeInForce": "GTC",
                 "side": side, "positionSide": position_side,
-                "quantity": self._floor_qty(normalized, decimals - attempt),
+                "quantity": floored_qty,
                 "price": price_str,
                 "newOrderRespType": "RESULT",
             }
@@ -389,6 +422,8 @@ class BinanceFuturesClient:
         return await self._request("GET", "/fapi/v2/positionRisk", signed=True)
 
     async def set_leverage(self, symbol, leverage):
+        if not self.live_trading_enabled or self.paper_trading:
+            return {"symbol": symbol, "leverage": leverage, "simulated": True}
         return await self._request("POST", "/fapi/v1/leverage", {
             "symbol": symbol, "leverage": leverage
         }, signed=True)
@@ -420,6 +455,8 @@ class BinanceFuturesClient:
 
     async def set_margin_type(self, symbol, margin_type="ISOLATED"):
         """Set margin mode before opening a new futures position."""
+        if not self.live_trading_enabled or self.paper_trading:
+            return {"symbol": symbol, "simulated": True}
         return await self._request("POST", "/fapi/v1/marginType", {
             "symbol": symbol, "marginType": str(margin_type).upper()
         }, signed=True)
@@ -486,7 +523,10 @@ class BinanceFuturesClient:
         for attempt in range(decimals + 1):
             params = {"symbol": symbol, "side": side, "type": order_type}
             if qty:
-                params["quantity"] = self._floor_qty(qty, decimals - attempt)
+                floored_qty = self._floor_qty(qty, decimals - attempt)
+                if floored_qty <= 0:
+                    raise ValueError(f"Quantity for {symbol} rounds down to zero")
+                params["quantity"] = floored_qty
             if price:
                 params["price"] = price
             if stop_price:
@@ -657,14 +697,16 @@ class BinanceFuturesClient:
         """订阅K线流(走代理)，callback(kline_dict)"""
         streams = "/".join(f"{s.lower()}@kline_{interval}" for s in symbols)
         url = f"{self.ws_url}/stream?streams={streams}"
+        reconnect_delay = 1.0
         while True:
             try:
                 session = await self._get_session()
-                async with session.ws_connect(url, proxy=self.proxy, timeout=30) as ws:
+                async with session.ws_connect(url, proxy=self.proxy, timeout=30, heartbeat=20) as ws:
                     async for msg in ws:
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             continue
                         data = json.loads(msg.data)
+                        reconnect_delay = 1.0
                         if "data" in data:
                             k = data["data"]["k"]
                             kline = {
@@ -681,20 +723,23 @@ class BinanceFuturesClient:
                             await callback(kline)
             except Exception as e:
                 print(f"[WS] 断线重连: {e}")
-                await asyncio.sleep(3)
+            await asyncio.sleep(reconnect_delay)
+            reconnect_delay = min(60.0, reconnect_delay * 2)
 
     async def ws_mark_price(self, symbols: list, callback):
         """订阅标记价格(走代理)"""
         streams = "/".join(f"{s.lower()}@markPrice@1s" for s in symbols)
         url = f"{self.ws_url}/stream?streams={streams}"
+        reconnect_delay = 1.0
         while True:
             try:
                 session = await self._get_session()
-                async with session.ws_connect(url, proxy=self.proxy, timeout=30) as ws:
+                async with session.ws_connect(url, proxy=self.proxy, timeout=30, heartbeat=20) as ws:
                     async for msg in ws:
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             continue
                         data = json.loads(msg.data)
+                        reconnect_delay = 1.0
                         if "data" in data:
                             d = data["data"]
                             await callback({
@@ -704,7 +749,8 @@ class BinanceFuturesClient:
                             })
             except Exception as e:
                 print(f"[WS markPrice] 断线重连: {e}")
-                await asyncio.sleep(3)
+            await asyncio.sleep(reconnect_delay)
+            reconnect_delay = min(60.0, reconnect_delay * 2)
 
     async def close(self):
         if self._session and not self._session.closed:

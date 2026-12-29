@@ -169,7 +169,7 @@ async def update_config(data: dict):
                 asyncio.create_task(t.client._session.close())
 
     if "risk" in data:
-        t.risk = RiskManager(cfg["risk"])
+        t.risk.apply_config(cfg["risk"])
 
     return {"ok": True, "entry_decision_mode": cfg.get("entry_decision_mode", "strategy_direct")}
 
