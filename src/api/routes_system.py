@@ -65,6 +65,14 @@ async def update_config(data: dict):
     t = get_trader()
     cfg = load_config()
 
+    _PROTECTED_MODE_KEYS = ("live_trading_enabled", "paper_trading", "trading_mode")
+    for mode_key in _PROTECTED_MODE_KEYS:
+        if mode_key in data and data[mode_key] != cfg.get(mode_key):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{mode_key} must be changed through /api/mode/switch",
+            )
+
     def merge_dict(current: dict, incoming: dict):
         for key, value in incoming.items():
             if key in ("api_key", "api_secret") and (not value or "***" in str(value)):
@@ -75,6 +83,8 @@ async def update_config(data: dict):
                 current[key] = value
 
     for k, v in data.items():
+        if k in _PROTECTED_MODE_KEYS:
+            continue
         if k in ("api_key", "api_secret") and ("***" in str(v) or v == ""):
             continue
         if k == "ai_committee" and isinstance(v, dict):
@@ -123,6 +133,11 @@ async def update_config(data: dict):
         account_node["ws_url"] = cfg["ws_url"]
         binance_creds_updated = True
 
+    if "proxy" in data:
+        proxy_val = (data.get("proxy") or "").strip()
+        cfg["proxy"] = proxy_val if proxy_val else None
+        account_node["proxy"] = cfg["proxy"] or ""
+
     if "risk" in data:
         try:
             t.risk.parse_config(cfg.get("risk"))
@@ -167,8 +182,6 @@ async def update_config(data: dict):
             t.swing_ohlc_cache.clear()
 
     if "proxy" in data:
-        proxy_val = (data.get("proxy") or "").strip()
-        cfg["proxy"] = proxy_val if proxy_val else None
         if hasattr(t, "client") and t.client:
             t.client.proxy = cfg["proxy"]
             if t.client._session and not t.client._session.closed:

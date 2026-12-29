@@ -2680,11 +2680,23 @@ class Trader:
         self.risk.trigger_emergency_stop(reason)
         print(f"🚨 [紧急急停] 已触发! 自动交易已关闭, 原因: {reason}")
 
+        # 急停时强制所有运行中网格进入收尾态，防止解除急停后残留网格继续自动补挂开仓单
+        grid_state = getattr(self, "grid_state", None)
+        if isinstance(grid_state, dict) and grid_state:
+            for st in grid_state.values():
+                if isinstance(st, dict):
+                    st["winding_down"] = True
+            if hasattr(self, "_persist_position_state"):
+                try:
+                    self._persist_position_state()
+                except Exception:
+                    pass
+
         cancelled = {}
         try:
             orders = await self.client.get_open_orders()
             for order in orders:
-                if order.get("type") != "LIMIT" or not BinanceFuturesClient.is_opening_order(order):
+                if not BinanceFuturesClient.is_opening_order(order):
                     continue
                 symbol, order_id = order["symbol"], order["orderId"]
                 try:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import math
 from datetime import datetime, timedelta
 from typing import Annotated
 from fastapi import APIRouter, Header, HTTPException
@@ -29,18 +30,55 @@ async def rank_preview(symbol: str, max_price: float = None, leverage: int = Non
     )
 
 
+def _parse_optional_positive_float(value, field_name: str):
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise HTTPException(status_code=422, detail=f"{field_name} must be a positive number")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail=f"{field_name} must be a positive number") from None
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise HTTPException(status_code=422, detail=f"{field_name} must be finite and positive")
+    return parsed
+
+
+def _parse_optional_positive_int(value, field_name: str):
+    parsed = _parse_optional_positive_float(value, field_name)
+    if parsed is None:
+        return None
+    if not float(parsed).is_integer():
+        raise HTTPException(status_code=422, detail=f"{field_name} must be a positive integer")
+    return int(parsed)
+
+
 @router.post("/api/rank_one_click")
 async def rank_one_click(data: dict = None, idempotency_key: OrderIntentKey = None):
     """榜单一键下单(支持自定义杠杆、仓位保证金、方向、止损止盈)"""
     data = data or {}
+    symbol = data.get("symbol", "")
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise HTTPException(status_code=422, detail="symbol is required")
+    max_price = _parse_optional_positive_float(data.get("max_price"), "max_price")
+    leverage = _parse_optional_positive_int(data.get("leverage"), "leverage")
+    margin = _parse_optional_positive_float(data.get("margin"), "margin")
+    sl = _parse_optional_positive_float(data.get("sl"), "sl")
+    tp = _parse_optional_positive_float(data.get("tp"), "tp")
+    side = data.get("side")
+    if side is not None and str(side).strip():
+        if str(side).strip().upper() not in ("LONG", "SHORT", "BUY", "SELL", "做多", "做空"):
+            raise HTTPException(status_code=422, detail="side must be LONG or SHORT")
+    else:
+        side = None
     return await execute_order_intent("rank", idempotency_key, data, lambda: get_trader().rank_one_click_open(
-        data.get("symbol", ""),
-        max_price=data.get("max_price"),
-        leverage=data.get("leverage"),
-        margin=data.get("margin"),
-        side=data.get("side"),
-        sl=data.get("sl"),
-        tp=data.get("tp"),
+        symbol.strip(),
+        max_price=max_price,
+        leverage=leverage,
+        margin=margin,
+        side=side,
+        sl=sl,
+        tp=tp,
     ))
 
 
@@ -265,15 +303,31 @@ async def close_position(data: dict, idempotency_key: OrderIntentKey = None):
 
 
 @router.post("/api/auto_trade")
-async def toggle_auto(data: dict):
+async def toggle_auto(data: dict = None):
     """开关自动交易 {enabled: bool}"""
+    data = data or {}
     t = get_trader()
-    t.auto_trade = data.get("enabled", not t.auto_trade)
+    if "enabled" in data and data["enabled"] is not None:
+        if not isinstance(data["enabled"], bool):
+            raise HTTPException(status_code=422, detail="enabled must be a boolean")
+        target = data["enabled"]
+    else:
+        target = not t.auto_trade
+    if target:
+        if getattr(t, "trading_mode", "") == "READONLY":
+            raise HTTPException(status_code=409, detail="Cannot enable auto_trade in READONLY mode")
+        if getattr(getattr(t, "risk", None), "emergency_stopped", False):
+            raise HTTPException(status_code=409, detail="Cannot enable auto_trade while emergency stop is active")
+    t.auto_trade = target
     return {"auto_trade": t.auto_trade}
 
 
 @router.post("/api/mode/switch")
-async def switch_trading_mode(data: dict):
+async def switch_trading_mode(data: dict = None):
     """切换交易分级模式: READONLY / SHADOW / PAPER / MICRO_LIVE / LIVE"""
-    mode = str(data.get("mode", "")).upper()
-    return get_trader().set_trading_mode(mode)
+    data = data or {}
+    mode = str(data.get("mode", "")).strip().upper()
+    try:
+        return get_trader().set_trading_mode(mode)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=f"Failed to persist trading mode: {exc}") from None

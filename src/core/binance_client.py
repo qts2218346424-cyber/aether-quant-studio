@@ -27,6 +27,17 @@ class OrderWriteBlocked(RuntimeError):
     """The process vetoed a write before handing it to the transport."""
 
 
+_EXCHANGE_WRITE_PATHS = frozenset({
+    "/fapi/v1/order",
+    "/fapi/v1/algoOrder",
+    "/fapi/v1/allOpenOrders",
+    "/fapi/v1/leverage",
+    "/fapi/v1/marginType",
+    "/fapi/v1/positionSide/dual",
+    "/fapi/v1/batchOrders",
+})
+
+
 class BinanceFuturesClient:
     def __init__(self, cfg: dict = None):
         self.cfg = cfg or load_config()
@@ -106,12 +117,14 @@ class BinanceFuturesClient:
             if self.proxy:
                 kwargs["proxy"] = self.proxy
 
-            if method.upper() == "POST" and path == "/fapi/v1/order":
+            upper_method = method.upper()
+            if upper_method != "GET" and path in _EXCHANGE_WRITE_PATHS:
                 if not self.live_trading_enabled or self.paper_trading:
-                    raise OrderWriteBlocked("Exchange order write blocked in simulated mode")
-                policy = getattr(self, "_allow_entry_now", None)
-                if self.is_opening_order(base_params) and policy is not None and not policy():
-                    raise OrderWriteBlocked("Exchange entry blocked by the current risk state")
+                    raise OrderWriteBlocked(f"Exchange write blocked in simulated mode: {upper_method} {path}")
+                if upper_method == "POST" and path == "/fapi/v1/order":
+                    policy = getattr(self, "_allow_entry_now", None)
+                    if self.is_opening_order(base_params) and policy is not None and not policy():
+                        raise OrderWriteBlocked("Exchange entry blocked by the current risk state")
 
             try:
                 async with session.request(method, f"{self.base_url}{path}", **kwargs) as resp:
@@ -136,7 +149,7 @@ class BinanceFuturesClient:
                     timestamp_retried = True
                     await self.sync_time()
                     continue
-                if status not in (502, 503, 504) or not remaining_read_retries:
+                if status not in (500, 502, 503, 504) or not remaining_read_retries:
                     raise BinanceAPIError(status, data)
 
             await asyncio.sleep(0.25 * (2 ** (2 - remaining_read_retries)))
