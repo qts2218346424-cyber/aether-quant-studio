@@ -23,6 +23,10 @@ class BinanceAPIError(RuntimeError):
         super().__init__(f"Binance API Error {status}: {data}")
 
 
+class OrderWriteBlocked(RuntimeError):
+    """The process vetoed a write before handing it to the transport."""
+
+
 class BinanceFuturesClient:
     def __init__(self, cfg: dict = None):
         self.cfg = cfg or load_config()
@@ -101,6 +105,13 @@ class BinanceFuturesClient:
             kwargs = {"headers": self._headers(), "params": request_params}
             if self.proxy:
                 kwargs["proxy"] = self.proxy
+
+            if method.upper() == "POST" and path == "/fapi/v1/order":
+                if not self.live_trading_enabled or self.paper_trading:
+                    raise OrderWriteBlocked("Exchange order write blocked in simulated mode")
+                policy = getattr(self, "_allow_entry_now", None)
+                if self.is_opening_order(base_params) and policy is not None and not policy():
+                    raise OrderWriteBlocked("Exchange entry blocked by the current risk state")
 
             try:
                 async with session.request(method, f"{self.base_url}{path}", **kwargs) as resp:
@@ -310,6 +321,12 @@ class BinanceFuturesClient:
             params["origClientOrderId"] = client_order_id
         return await self._request("GET", "/fapi/v1/order", params, signed=True)
 
+    @staticmethod
+    def is_opening_order(params):
+        if any(str(params.get(flag, "")).lower() == "true" for flag in ("reduceOnly", "closePosition")):
+            return False
+        return (params.get("side"), params.get("positionSide")) not in {("SELL", "LONG"), ("BUY", "SHORT")}
+
     async def _submit_single_order(self, params):
         """Reconcile an ambiguous write without replaying it."""
         symbol = params["symbol"]
@@ -324,6 +341,9 @@ class BinanceFuturesClient:
             raise RuntimeError(f"Order intent persistence unavailable for {symbol}")
         try:
             result = await self._request("POST", "/fapi/v1/order", params, signed=True)
+        except OrderWriteBlocked:
+            unresolved.pop(symbol, None)
+            raise
         except (asyncio.TimeoutError, OSError, BinanceAPIError) as exc:
             if isinstance(exc, BinanceAPIError) and 400 <= exc.status < 500 and exc.code != -1007:
                 unresolved.pop(symbol, None)

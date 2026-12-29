@@ -288,3 +288,17 @@ def test_s11_non_finite_exchange_positions_and_optional_sizing_inputs_are_blocke
         balance=1000, entry_price=100, side="LONG", risk_pct=float("nan"),
     )
     assert not sizing["allowed"] and sizing["qty"] == 0
+
+
+def test_s25_chart_exchange_failure_is_structured_502(monkeypatch):
+    from app import app
+    from src.api import routes_trading
+    from starlette.testclient import TestClient
+
+    endpoint = AsyncMock(side_effect=RuntimeError("synthetic transport details"))
+    monkeypatch.setattr(routes_trading, "get_trader", lambda: SimpleNamespace(manual_limit_open=endpoint))
+    response = TestClient(app).post("/api/chart_limit_order", json={
+        "symbol": "BTCUSDT", "side": "BUY", "quantity": 1, "price": 100,
+    })
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "error": "Exchange order service unavailable"}

@@ -98,3 +98,86 @@ async def test_corrupt_position_snapshot_fails_closed_without_overwriting(tmp_pa
     assert recovered.risk.circuit_breaker_active
     assert target.read_text() == '{"version":'
     assert recovered.tp_state == recovered.grid_state == {}
+
+
+@pytest.mark.anyio
+async def test_s21_api_intent_replays_cached_result_and_rejects_conflicts(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from src.api import order_intents
+
+    monkeypatch.setattr(order_intents, "ORDER_INTENT_DB", tmp_path / "intents.db")
+    key = "fixture-order-intent-1"
+    payload = {"symbol": "BTCUSDT", "quantity": 1}
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def place():
+        entered.set()
+        await release.wait()
+        return {"ok": True, "orderId": 45}
+
+    execute = AsyncMock(side_effect=place)
+    task = asyncio.create_task(order_intents.execute_order_intent("chart", key, payload, execute))
+    await entered.wait()
+    try:
+        with pytest.raises(HTTPException) as pending:
+            await order_intents.execute_order_intent("chart", key, payload, execute)
+        assert pending.value.status_code == 409
+    finally:
+        release.set()
+        result = await task
+    assert await order_intents.execute_order_intent("chart", key, payload, execute) == result
+    with pytest.raises(HTTPException) as conflict:
+        await order_intents.execute_order_intent("chart", key, {**payload, "quantity": 2}, execute)
+    assert conflict.value.status_code == 409
+    execute.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_s24_restart_recovers_grid_fill_from_own_terminal_order(tmp_path):
+    target = tmp_path / "position-state.json"
+    before = SimpleNamespace(
+        _position_state_file=lambda: target, risk=RiskManager(), tp_state={},
+        grid_state={"BTCUSDT": {"center": 100, "spacing": 2, "atr": 1, "lev": 3,
+                               "round_trips": 0, "grid_pnl": 0, "winding_down": False,
+                               "rungs": [{"buy_phase": "entry", "buy_id": "17", "buy_price": 98,
+                                          "long_qty": 2, "sell_phase": "done", "sell_id": None}]}},
+    )
+    assert Trader._persist_position_state(before)
+    client = SimpleNamespace(
+        get_open_orders=AsyncMock(return_value=[]),
+        get_order=AsyncMock(return_value={"orderId": 17, "clientOrderId": "gridbot-recovery",
+                                          "status": "FILLED", "executedQty": "1"}),
+        get_positions=AsyncMock(return_value=[{"symbol": "BTCUSDT", "positionSide": "LONG", "positionAmt": "1"}]),
+        get_ticker=AsyncMock(return_value={"lastPrice": "100"}),
+        place_limit_order=AsyncMock(return_value={"orderId": 18, "status": "NEW"}),
+    )
+    recovered = Trader.__new__(Trader)
+    recovered.client, recovered.risk, recovered._position_state_file = client, RiskManager(), lambda: target
+    recovered.tp_state, recovered.grid_state, recovered._grid_cfg = {}, {}, lambda: {}
+    await recovered._restore_position_state([{"symbol": "BTCUSDT", "side": "LONG", "entry_price": 98}])
+    assert recovered._position_state_ready
+    await recovered._grid_manage()
+    args = client.place_limit_order.await_args.args
+    assert args[:5] == ("BTCUSDT", "SELL", "LONG", 1, 100)
+    assert recovered.grid_state["BTCUSDT"]["rungs"][0]["buy_id"] == "18"
+
+
+@pytest.mark.anyio
+async def test_order_transport_rechecks_emergency_after_settings_and_leaves_exits_allowed():
+    from unittest.mock import MagicMock
+
+    client = BinanceFuturesClient({
+        "api_key": "", "api_secret": "", "live_trading_enabled": True, "paper_trading": False,
+    })
+    client.normalize_quantity = AsyncMock(return_value=1.0)
+    client._allow_entry_now = lambda: False
+    session = MagicMock()
+    response = MagicMock(status=200)
+    response.json = AsyncMock(return_value={"orderId": 19, "status": "FILLED"})
+    session.request.return_value.__aenter__.return_value = response
+    client._get_session = AsyncMock(return_value=session)
+    with pytest.raises(RuntimeError, match="current risk state"):
+        await client.place_order("BTCUSDT", "BUY", quantity=1)
+    session.request.assert_not_called()
+    assert (await client.place_order("BTCUSDT", "SELL", quantity=1, reduce_only=True))["orderId"] == 19
+    session.request.assert_called_once()

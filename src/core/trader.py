@@ -300,6 +300,10 @@ class Trader:
         self.client = BinanceFuturesClient(self.cfg)
         self.strategy = StrategyEngine(self.cfg["strategy"])
         self.risk = RiskManager(self.cfg["risk"])
+        self.client._allow_entry_now = lambda: (
+            self.trading_mode != "READONLY" and not self.risk.emergency_stopped
+            and not self.risk.circuit_breaker_active
+        )
         self.position_sizer = PositionSizer(self.cfg)
         if self.cfg.get("risk_preset"):
             self.risk.apply_preset(self.cfg.get("risk_preset"))
@@ -2676,32 +2680,38 @@ class Trader:
         self.risk.trigger_emergency_stop(reason)
         print(f"🚨 [紧急急停] 已触发! 自动交易已关闭, 原因: {reason}")
 
-        cancelled = await self.client.cancel_all_orders_globally()
+        cancelled = {}
+        try:
+            orders = await self.client.get_open_orders()
+            for order in orders:
+                if order.get("type") != "LIMIT" or not BinanceFuturesClient.is_opening_order(order):
+                    continue
+                symbol, order_id = order["symbol"], order["orderId"]
+                try:
+                    await self.client.cancel_order(symbol, order_id=order_id)
+                    cancelled[str(order_id)] = "CANCELLED"
+                except Exception:
+                    cancelled[str(order_id)] = "UNCONFIRMED"
+        except Exception:
+            cancelled["_query_error"] = "Open order snapshot unavailable"
 
         flatten_results = {}
         if flatten_positions:
             try:
                 positions = await self.client.get_positions()
-                symbols_to_close = []
                 for p in positions:
-                    amt = float(p.get("positionAmt", 0))
-                    sym = p.get("symbol")
-                    if abs(amt) > 1e-6 and sym:
-                        symbols_to_close.append((sym, amt))
-
-                for sym, amt in symbols_to_close:
-                    try:
-                        if amt > 0:
-                            res = await self.client.market_close_long(sym, abs(amt))
-                        else:
-                            res = await self.client.market_close_short(sym, abs(amt))
-                        flatten_results[sym] = "CLOSED"
-                        self.tp_state.pop(sym, None)
-                        await self.client.cancel_all_orders(sym)
-                    except Exception as ce:
-                        flatten_results[sym] = f"ERROR: {ce}"
-            except Exception as pe:
-                flatten_results["_query_error"] = str(pe)
+                    amt = float(p["positionAmt"])
+                    if not math.isfinite(amt) or not amt:
+                        continue
+                    sym, side = p["symbol"], "LONG" if amt > 0 else "SHORT"
+                    outcome = await self._close_pos(
+                        sym, side, abs(amt), reason,
+                        entry_price=float(p.get("entryPrice", 0)),
+                        exit_price=float(p.get("markPrice", 0)),
+                    )
+                    flatten_results[f"{sym}:{side}"] = outcome
+            except Exception:
+                flatten_results["_query_error"] = "Position snapshot unavailable"
 
         self._record_execution_event(
             "EMERGENCY_KILL_SWITCH", "triggered", "ALL", "ALL",
@@ -2991,7 +3001,15 @@ class Trader:
                 expected = {str(rung[f"{side}_id"]) for rung in saved["rungs"]
                             for side in ("buy", "sell")
                             if rung[f"{side}_phase"] in ("entry", "exit")}
-                if expected and expected <= open_ids:
+                verified = bool(expected)
+                for order_id in expected - open_ids:
+                    row = await self.client.get_order(symbol, order_id=order_id)
+                    if (str(row.get("orderId")) != order_id
+                            or row.get("status") not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH")
+                            or not str(row.get("clientOrderId", "")).startswith("gridbot-")):
+                        verified = False
+                        break
+                if verified:
                     restored_grid[symbol] = saved
                 elif expected or any(key[0] == symbol for key in active):
                     self.risk.trip_circuit_breaker(f"Grid order ownership requires review: {symbol}")
@@ -3357,6 +3375,8 @@ class Trader:
             )
             if not allowed or (2 * rungs * rung_notional) / lev > available * float(gcfg.get("max_margin_ratio", 0.8)):
                 return
+            if await self.client._position_side("LONG") != "LONG":
+                return
             await self._prepare_new_position(symbol, lev)
         except Exception as e:
             print(f"[网格] {symbol} 初始化失败: {e}")
@@ -3415,164 +3435,100 @@ class Trader:
     @_exclusive_execution(entry=False)
     async def _grid_manage_symbol(self, symbol, st):
         try:
-            open_orders = await self.client.get_open_orders(symbol)
+            orders = await self.client.get_open_orders(symbol)
+            positions = await self.client.get_positions()
+            ticker = await self.client.get_ticker(symbol)
+            price = float(ticker["lastPrice"])
+            inventory = {
+                row["positionSide"]: abs(float(row["positionAmt"]))
+                for row in positions if row["symbol"] == symbol
+            }
         except Exception:
             return
-        # 网格腿的止盈单是 reduce-only 语义: 双向模式下若对应方向持仓为 0,
-        # 交易所必然拒绝(-2022)。每轮拉一次真实持仓, 无持仓的腿直接收尾。
-        try:
-            pos_map = {}
-            for p in await self.client.get_positions():
-                if p["symbol"] == symbol and float(p["positionAmt"]) != 0:
-                    pos_map[str(p.get("positionSide", ""))] = float(p["positionAmt"])
-            st["has_long_pos"] = bool(pos_map.get("LONG"))
-            st["has_short_pos"] = bool(pos_map.get("SHORT"))
-        except Exception:
-            return
-        open_ids = {str(o.get("orderId")) for o in open_orders or []}
-        price = 0.0
-        try:
-            tk = await self.client.get_ticker(symbol)
-            price = float(tk.get("lastPrice") or 0)
-        except Exception:
-            pass
-        # 突破保护: 价格冲出网格边界 → 撤掉所有入场单, 只留止盈单收尾
-        if price > 0 and not st["winding_down"]:
-            bound = max(st["atr"] * float(self._grid_cfg().get("breakout_atr", 3.0)),
-                        st["spacing"] * (len(st["rungs"]) + 1))
-            if abs(price - st["center"]) > bound:
-                st["winding_down"] = True
-                for rung in st["rungs"]:
-                    try:
-                        if rung["buy_phase"] == "entry":
-                            await self.client.cancel_order(symbol, order_id=rung["buy_id"])
-                            rung["buy_phase"] = "cancelled"
-                        if rung["sell_phase"] == "entry":
-                            await self.client.cancel_order(symbol, order_id=rung["sell_id"])
-                            rung["sell_phase"] = "cancelled"
-                    except Exception:
-                        pass
-                print(f"[网格] {symbol} 价格突破边界({price}), 撤入场单收尾")
+        open_ids = {str(order["orderId"]) for order in orders}
+        for order in orders:
+            side = order.get("positionSide")
+            if (order.get("side"), side) in {("SELL", "LONG"), ("BUY", "SHORT")}:
+                remaining = max(0.0, self._number(order.get("origQty")) - self._number(order.get("executedQty")))
+                inventory[side] = max(0.0, inventory.get(side, 0) - remaining)
+        bound = max(st["atr"] * float(self._grid_cfg().get("breakout_atr", 4.0)),
+                    st["spacing"] * (len(st["rungs"]) + 1))
+        if (math.isfinite(price) and price > 0 and abs(price - st["center"]) > bound
+                or getattr(self, "trading_mode", "") == "READONLY"
+                or self.risk.emergency_stopped or self.risk.circuit_breaker_active):
+            st["winding_down"] = True
+
         for rung in st["rungs"]:
-            # ---- 多头腿: 低位买入 → 高一格卖出 ----
-            if rung["buy_phase"] == "entry" and rung["buy_id"] not in open_ids:
-                if st["winding_down"]:
-                    rung["buy_phase"] = "cancelled"
-                else:
-                    # 止盈单=reduce-only语义: 双向模式无多头持仓时交易所必拒(-2022)。
-                    # 入场单消失但持仓为零(被外部平掉/撤单)时标记 done 收尾, 不无限重试。
-                    if not st["has_long_pos"]:
-                        rung["buy_phase"] = "done"
-                        print(f"[网格] {symbol} 多头无持仓, 止盈腿放弃(收尾)")
-                        continue
-                    exit_price = rung["buy_price"] + st["spacing"]
-                    cid = f"gridbot-{symbol[:6]}-XB{rung['i']}-{int(time.time() * 1000) % 100000000}"
-                    try:
-                        o = await self.client.place_limit_order(
-                            symbol, "SELL", "LONG", rung["long_qty"], exit_price, cid)
-                        rung["buy_id"] = str(o.get("orderId"))
-                        rung["buy_phase"] = "exit"
-                    except Exception as e:
-                        # 止盈挂单失败(-2022等)不能无限重试: 已触发的
-                        # 入场腿不再产生新动作, 直接标记 done 收尾
-                        print(f"[网格] {symbol} 多头止盈挂单失败: {e} (收尾)")
-                        rung["buy_phase"] = "done"
-            elif rung["buy_phase"] == "exit" and rung["buy_id"] not in open_ids:
-                confirmed = await self.client.get_order(symbol, order_id=rung["buy_id"])
-                if confirmed.get("status") != "FILLED":
-                    st["winding_down"] = True
-                    self.risk.trip_circuit_breaker(f"Grid exit not confirmed: {symbol}")
+            for leg, direction, entry_side, exit_side, qty_key, sign in (
+                ("buy", "LONG", "BUY", "SELL", "long_qty", 1),
+                ("sell", "SHORT", "SELL", "BUY", "short_qty", -1),
+            ):
+                phase_key, id_key = f"{leg}_phase", f"{leg}_id"
+                phase, identifier = rung[phase_key], rung[id_key]
+                if phase not in ("entry", "exit"):
                     continue
-                st["round_trips"] += 1
-                st["grid_pnl"] += st["spacing"] * rung["long_qty"]
-                print(f"[网格] {symbol} 多头一格落袋 +{st['spacing'] * rung['long_qty']:.4f}U "
-                      f"(累计{st['grid_pnl']:.4f}U/{st['round_trips']}回合)")
-                if st["winding_down"]:
-                    rung["buy_phase"] = "done"
-                else:
-                    cid = f"gridbot-{symbol[:6]}-B{rung['i']}-{int(time.time() * 1000) % 100000000}"
-                    try:
-                        account = await self.client.get_account()
-                        positions = await self.client.get_positions()
-                        allowed, eff_lev, _, _ = self.risk.check_execution_risk_gate(
-                            symbol, "LONG", rung["buy_price"], rung["long_qty"], st["lev"],
-                            float(account["totalWalletBalance"]), positions,
-                            data_last_updated_ts=self.last_market_data_ts,
-                        )
-                        if not allowed or eff_lev != st["lev"]:
-                            rung["buy_phase"] = "done"
+                if identifier in open_ids:
+                    if st["winding_down"] and phase == "entry":
+                        try:
+                            await self.client.cancel_order(symbol, order_id=identifier)
+                        except Exception:
+                            pass
+                    continue
+                try:
+                    settled = await self.client.get_order(symbol, order_id=identifier)
+                    status = settled.get("status")
+                    if status not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"):
+                        continue
+                    executed = self._number(settled.get("executedQty"))
+                    entry_price = rung[f"{leg}_price"]
+                    qty = rung[qty_key]
+                    if phase == "entry":
+                        if executed <= 0:
+                            rung[phase_key] = "done"
+                            continue
+                        close_qty = min(executed, inventory.get(direction, 0))
+                        if close_qty <= 0:
+                            # Inventory may lag the terminal order query by one poll.
                             continue
                         o = await self.client.place_limit_order(
-                            symbol, "BUY", "LONG", rung["long_qty"], rung["buy_price"], cid)
-                        rung["buy_id"] = str(o.get("orderId"))
-                        rung["buy_phase"] = "entry"
-                    except Exception as e:
-                        print(f"[网格] {symbol} 多头重挂失败: {e}")
-                        rung["buy_phase"] = "done"
-            # ---- 空头腿: 高位卖出 → 低一格买回 ----
-            if rung["sell_phase"] == "entry" and rung["sell_id"] not in open_ids:
-                if st["winding_down"]:
-                    rung["sell_phase"] = "cancelled"
-                else:
-                    if not st["has_short_pos"]:
-                        rung["sell_phase"] = "done"
-                        print(f"[网格] {symbol} 空头无持仓, 止盈腿放弃(收尾)")
-                        continue
-                    exit_price = rung["sell_price"] - st["spacing"]
-                    cid = f"gridbot-{symbol[:6]}-XS{rung['i']}-{int(time.time() * 1000) % 100000000}"
-                    try:
-                        o = await self.client.place_limit_order(
-                            symbol, "BUY", "SHORT", rung["short_qty"], exit_price, cid)
-                        rung["sell_id"] = str(o.get("orderId"))
-                        rung["sell_phase"] = "exit"
-                    except Exception as e:
-                        # 止盈挂单失败(-2022等)不能无限重试: 已触发的
-                        # 入场腿不再产生新动作, 直接标记 done 收尾
-                        print(f"[网格] {symbol} 空头止盈挂单失败: {e} (收尾)")
-                        rung["sell_phase"] = "done"
-            elif rung["sell_phase"] == "exit" and rung["sell_id"] not in open_ids:
-                confirmed = await self.client.get_order(symbol, order_id=rung["sell_id"])
-                if confirmed.get("status") != "FILLED":
-                    st["winding_down"] = True
-                    self.risk.trip_circuit_breaker(f"Grid exit not confirmed: {symbol}")
-                    continue
-                st["round_trips"] += 1
-                st["grid_pnl"] += st["spacing"] * rung["short_qty"]
-                print(f"[网格] {symbol} 空头一格落袋 +{st['spacing'] * rung['short_qty']:.4f}U "
-                      f"(累计{st['grid_pnl']:.4f}U/{st['round_trips']}回合)")
-                if st["winding_down"]:
-                    rung["sell_phase"] = "done"
-                else:
-                    cid = f"gridbot-{symbol[:6]}-S{rung['i']}-{int(time.time() * 1000) % 100000000}"
-                    try:
-                        account = await self.client.get_account()
-                        positions = await self.client.get_positions()
-                        allowed, eff_lev, _, _ = self.risk.check_execution_risk_gate(
-                            symbol, "SHORT", rung["sell_price"], rung["short_qty"], st["lev"],
-                            float(account["totalWalletBalance"]), positions,
-                            data_last_updated_ts=self.last_market_data_ts,
+                            symbol, exit_side, direction, close_qty,
+                            entry_price + sign * st["spacing"], f"gridbot-{uuid.uuid4().hex[:24]}",
                         )
-                        if not allowed or eff_lev != st["lev"]:
-                            rung["sell_phase"] = "done"
-                            continue
-                        o = await self.client.place_limit_order(
-                            symbol, "SELL", "SHORT", rung["short_qty"], rung["sell_price"], cid)
-                        rung["sell_id"] = str(o.get("orderId"))
-                        rung["sell_phase"] = "entry"
-                    except Exception as e:
-                        print(f"[网格] {symbol} 空头重挂失败: {e}")
-                        rung["sell_phase"] = "done"
-        # 收尾完成: 所有腿结束且无挂单 → 移除网格状态
-        # (不限于 winding_down: 止盈腿因无持仓被放弃后, 网格不再产生新动作, 直接收尾)
-        phases = [rung["buy_phase"] for rung in st["rungs"]] + \
-                 [rung["sell_phase"] for rung in st["rungs"]]
-        if all(p in ("cancelled", "done") for p in phases) and not open_ids:
-            if st["winding_down"] or any(p == "done" for p in phases):
-                self._record_execution_event(
-                    "GRID", "success", symbol, "NEUTRAL",
-                    f"网格收尾: {st['round_trips']}回合 毛利润{st['grid_pnl']:.4f}U")
-                self.grid_state.pop(symbol, None)
-                print(f"[网格] {symbol} 收尾完成 {st['round_trips']}回合/{st['grid_pnl']:.4f}U")
+                        rung[id_key], rung[phase_key], rung[qty_key] = str(o["orderId"]), "exit", close_qty
+                        inventory[direction] -= close_qty
+                        continue
+                    if status != "FILLED" or executed < qty * 0.999:
+                        st["winding_down"] = True
+                        self.risk.trip_circuit_breaker(f"Grid exit requires reconciliation: {symbol}")
+                        rung[phase_key] = "done"
+                        continue
+                    st["round_trips"] += 1
+                    st["grid_pnl"] += st["spacing"] * executed
+                    rung[phase_key] = "done"
+                    if st["winding_down"]:
+                        continue
+                    account = await self.client.get_account()
+                    allowed, leverage, _, _ = self.risk.check_execution_risk_gate(
+                        symbol, direction, entry_price, qty, st["lev"],
+                        float(account["totalWalletBalance"]), positions,
+                        data_last_updated_ts=self.last_market_data_ts,
+                    )
+                    if allowed and leverage == st["lev"] and not getattr(self, "_entry_in_flight", False):
+                        self._entry_in_flight = True
+                        try:
+                            order = await self.client.place_limit_order(
+                                symbol, entry_side, direction, qty, entry_price, f"gridbot-{uuid.uuid4().hex[:24]}",
+                            )
+                        finally:
+                            self._entry_in_flight = False
+                        rung[id_key], rung[phase_key] = str(order["orderId"]), "entry"
+                except Exception:
+                    st["winding_down"] = True
+                    self.risk.trip_circuit_breaker(f"Grid fill/order state requires reconciliation: {symbol}")
+
+        if all(rung[f"{leg}_phase"] in ("cancelled", "done")
+               for rung in st["rungs"] for leg in ("buy", "sell")) and not open_ids and not any(inventory.values()):
+            self.grid_state.pop(symbol, None)
 
     @_exclusive_execution(entry=True)
     async def _execute_signal(self, symbol: str, signal: int, price: float,

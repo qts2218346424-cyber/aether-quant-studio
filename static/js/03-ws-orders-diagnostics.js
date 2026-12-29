@@ -590,11 +590,7 @@ async function submitQuickOrder() {
   submitBtn.textContent = '正在提交订单...';
 
   try {
-    const res = await fetch('/api/rank_one_click', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
+    const res = await fetchOrderIntent('/api/rank_one_click', payload);
     const isJSON = (res.headers.get('content-type') || '').includes('application/json');
     const data = isJSON ? await res.json() : {};
     if (!res.ok || !isJSON || data.ok === false || data.error) {
@@ -1103,7 +1099,7 @@ async function toggleAuto() {
 async function closePosition(symbol) {
   if (!confirm(`平仓 ${symbol}?`)) return;
   try {
-    const r = await fetch('/api/close', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({symbol}) });
+    const r = await fetchOrderIntent('/api/close', {symbol});
     const d = await r.json();
     if (d.error) alert(`平仓失败: ${symbol}\n${d.error}`);
     else if (d.orderId || d.status) alert(`平仓成功: ${symbol}\n订单号 ${d.orderId || '-'} · ${d.status || ''}`);

@@ -160,12 +160,13 @@ async def test_rate_limit_cooldown_rejects_followup_before_network(status):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("method,attempts", [("GET", 3), ("POST", 1)])
-async def test_html_gateway_status_preserved_and_only_reads_retried(monkeypatch, method, attempts):
+@pytest.mark.parametrize("status", [502, 503])
+async def test_html_gateway_status_preserved_and_only_reads_retried(monkeypatch, method, attempts, status):
     from unittest.mock import MagicMock
     from binance_client import BinanceAPIError
 
     client = BinanceFuturesClient({"api_key": "", "api_secret": ""})
-    response = MagicMock(status=502)
+    response = MagicMock(status=status)
     response.json = AsyncMock(side_effect=ValueError("not JSON"))
     session = MagicMock()
     session.request.return_value.__aenter__.return_value = response
@@ -174,7 +175,7 @@ async def test_html_gateway_status_preserved_and_only_reads_retried(monkeypatch,
 
     with pytest.raises(BinanceAPIError) as failure:
         await client._request(method, "/fixture")
-    assert failure.value.status == 502
+    assert failure.value.status == status
     assert session.request.call_count == attempts
 
 

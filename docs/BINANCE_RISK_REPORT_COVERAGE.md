@@ -5,13 +5,13 @@ These IDs are from the report, not pytest collection counters.
 | Finding | Handling | Scenario |
 |---|---|---|
 | H-01 | Removed blanket cancellation after reduction; directional cleanup only after confirmed flat | 17 |
-| H-02 | Admission by symbol and entry lane; stable ID and checkpoint per write, query on ambiguous transport. No end-to-end replay key for a fresh API request after a confirmed result | 16, 21, 22 |
+| H-02 | Admission by symbol and entry lane; stable ID/checkpoint per exchange write plus durable HTTP replay keys for chart, ranking and close. Clients supply and reuse Idempotency-Key; omitted keys denote new requests | 16, 21, 22 |
 | H-03 | Chart, manual, recommendation, strategy, pyramid/pullback, and grid initial/re-entry hard gates | 14, 19 |
 | H-04 | Simulated account settings blocked; mode switch synchronizes the client | 13 |
 | H-05 | Validate risk settings before save and update the existing owning object | 27 |
 | H-06 | Validate finite order values, timestamps, inventory, and sizing inputs | 11 |
 | H-07 | Maker cancellation resolves cumulative fill; unknown final state latches and never falls back to market | 16, 18 |
-| H-08 | Atomic short/grid checkpoint and startup matching; unknown ownership is latched, not silently adopted | 24 |
+| H-08 | Atomic short/grid checkpoint and startup matching of live legs and known grid terminal orders; unknown ownership is latched, not silently adopted | 24 |
 | M-01 | Timeout, bounded read-only retry, and client-wide rate-limit cooldown | 1-6 |
 | M-02 | WS heartbeat/backoff and closed-candle ordering; forming candles do not rewrite closed data | 7 |
 | M-03 | Reconcile by symbol and hedge leg, including managed grid legs | 23 |
@@ -33,7 +33,7 @@ M: tests/test_report_risk_scenarios.py.
 |---|---|
 | 1 | M test_transport_read_retry_only, timeout case |
 | 2 | M test_transport_read_retry_only, reset case, plus S23 breaker recovery |
-| 3 | G test_html_gateway_status_preserved_and_only_reads_retried, HTML 502 representative |
+| 3 | G test_html_gateway_status_preserved_and_only_reads_retried, HTML 502 and 503 |
 | 4 | G test_rate_limit_cooldown_rejects_followup_before_network, 429 case |
 | 5 | Same test, 418 case |
 | 6 | M test_s06_timestamp_retries_once_with_new_signature |
@@ -51,15 +51,15 @@ M: tests/test_report_risk_scenarios.py.
 | 18 | tests/test_execution_diagnostics.py, test_partial_result_does_not_count_as_completed |
 | 19 | M test_s19_quantity_floor_and_minimum_notional and tests/test_risk_manager.py |
 | 20 | M test_s08_s20_gap_through_hard_stop_uses_open_and_adverse_impact and test_s20_funding_debits_feed_daily_loss_without_crediting_funding_windfalls; tests/test_execution_diagnostics.py close accounting |
-| 21 | E test_cross_entry_and_close_reject_overlapping_symbol_intent and test_ambiguous_market_write_reconciles_by_id_without_post_replay |
+| 21 | E test_cross_entry_and_close_reject_overlapping_symbol_intent, test_ambiguous_market_write_reconciles_by_id_without_post_replay and test_s21_api_intent_replays_cached_result_and_rejects_conflicts |
 | 22 | M test_s22_second_close_cannot_run_while_first_is_unconfirmed |
 | 23 | M test_s23_hedge_legs_are_independent_and_network_breaker_recovers_only_when_clean |
-| 24 | E test_restart_restores_matching_short_term_and_grid_state and test_corrupt_position_snapshot_fails_closed_without_overwriting; M test_s24_journal_corruption_preserved_and_failed_atomic_replace_keeps_old_value |
-| 25 | M test_s25_malformed_orders_and_plan_return_structured_422 |
+| 24 | E test_restart_restores_matching_short_term_and_grid_state, test_s24_restart_recovers_grid_fill_from_own_terminal_order and test_corrupt_position_snapshot_fails_closed_without_overwriting; M test_s24_journal_corruption_preserved_and_failed_atomic_replace_keeps_old_value |
+| 25 | M test_s25_malformed_orders_and_plan_return_structured_422 and test_s25_chart_exchange_failure_is_structured_502 |
 | 26 | M test_s26_execution_diagnostics_use_real_risk_state |
 | 27 | G test_risk_config_reload_preserves_runtime_guards; M test_s27_invalid_hot_reload_is_atomic |
 | 28 | M test_s28_mutating_route_denies_wrong_password_and_cross_site_origin |
-| 29 | G test_ws_nested_metrics_are_strict_json; browser stale/error behavior still needs integration validation |
+| 29 | G test_ws_nested_metrics_are_strict_json; tests/order_frontend_offline.mjs exercises stale snapshot and retry handling using synthetic DOM and fetch |
 
 ## Operator and verification notes
 

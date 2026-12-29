@@ -6,16 +6,19 @@ import asyncio
 import datetime as dt
 import logging
 from datetime import datetime, timedelta
-from fastapi import APIRouter, HTTPException
+from typing import Annotated
+from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from obsidian_bridge import obsidian_bridge
 from src.api.context import get_trader
+from src.api.order_intents import execute_order_intent
 from src.paths import DATA_DIR
 from trade_journal import journal
 
 logger = logging.getLogger("app.trading")
 router = APIRouter(tags=["trading"])
+OrderIntentKey = Annotated[str | None, Header(alias="Idempotency-Key")]
 
 
 @router.get("/api/rank_preview")
@@ -27,10 +30,10 @@ async def rank_preview(symbol: str, max_price: float = None, leverage: int = Non
 
 
 @router.post("/api/rank_one_click")
-async def rank_one_click(data: dict = None):
+async def rank_one_click(data: dict = None, idempotency_key: OrderIntentKey = None):
     """榜单一键下单(支持自定义杠杆、仓位保证金、方向、止损止盈)"""
     data = data or {}
-    return await get_trader().rank_one_click_open(
+    return await execute_order_intent("rank", idempotency_key, data, lambda: get_trader().rank_one_click_open(
         data.get("symbol", ""),
         max_price=data.get("max_price"),
         leverage=data.get("leverage"),
@@ -38,19 +41,19 @@ async def rank_one_click(data: dict = None):
         side=data.get("side"),
         sl=data.get("sl"),
         tp=data.get("tp"),
-    )
+    ))
 
 
 @router.post("/api/chart_limit_order")
-async def chart_limit_order(data: dict):
+async def chart_limit_order(data: dict, idempotency_key: OrderIntentKey = None):
     """K线图票据提交GTC限价开仓；不执行平仓、自动交易或保护单。"""
     try:
-        return await get_trader().manual_limit_open(
+        return await execute_order_intent("chart", idempotency_key, data, lambda: get_trader().manual_limit_open(
             symbol=data.get("symbol", ""),
             side=data.get("side", ""),
             quantity=data.get("quantity"),
             price=data.get("price"),
-        )
+        ))
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
     except (RuntimeError, OSError):
@@ -250,12 +253,15 @@ async def export_trades_md(date: str = None):
 
 
 @router.post("/api/close")
-async def close_position(data: dict):
+async def close_position(data: dict, idempotency_key: OrderIntentKey = None):
     """平仓 {symbol}"""
     symbol = data.get("symbol")
     if not isinstance(symbol, str) or not symbol.strip():
         raise HTTPException(status_code=422, detail="symbol is required")
-    return await get_trader().close_position(symbol.strip().upper())
+    symbol = symbol.strip().upper()
+    return await execute_order_intent(
+        "close", idempotency_key, {"symbol": symbol}, lambda: get_trader().close_position(symbol),
+    )
 
 
 @router.post("/api/auto_trade")

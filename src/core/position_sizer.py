@@ -208,7 +208,8 @@ class PositionSizer:
                                                and float(v) >= 0) for v in sizing_inputs)
         except (TypeError, ValueError, OverflowError):
             optional_valid = False
-        if not (optional_valid and math.isfinite(bal) and bal > 0 and math.isfinite(entry) and entry > 0):
+        required_present = all(v is not None for v in (max_exchange_leverage, regime_multiplier, min_notional))
+        if not (optional_valid and required_present and math.isfinite(bal) and bal > 0 and math.isfinite(entry) and entry > 0):
             return {
                 "allowed": False,
                 "reason": "账户余额或入场价格无效",
